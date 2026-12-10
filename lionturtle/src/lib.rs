@@ -23,6 +23,14 @@ pub use page::Compression;
 pub use tree::{TreeConfig, TreeStats};
 pub use types::{Op, OpRef, Value, WriteOp};
 
+/// Whether `TURTLEKV_DEBUG` was set in the process environment, cached once so
+/// hot allocator and commit paths never scan `environ` or contend on the
+/// global environment lock.
+pub(crate) fn debug_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("TURTLEKV_DEBUG").is_some())
+}
+
 /// Internal items exposed only for workspace benchmarks and examples.
 /// Not part of the public API and subject to change without notice.
 #[doc(hidden)]

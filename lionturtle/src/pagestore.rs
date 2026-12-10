@@ -141,6 +141,10 @@ struct ClassAlloc {
     /// Free slots that still hold disk space, with their reach and the
     /// reclaim that freed each.
     unpunched: BTreeMap<u32, (u32, u64)>,
+    /// High-water allocated reach for live slots reused by a shorter blob
+    /// within [`REUSE_SLACK`], so reclaiming them still accounts for the
+    /// unpunched tail blocks until the slot is hole-punched.
+    live_reach: HashMap<u32, u32>,
 }
 
 pub struct PageStore {
@@ -300,6 +304,9 @@ impl PageStore {
             Some(entry) => {
                 a.free.remove(&entry);
                 a.unpunched.remove(&entry.1);
+                if entry.0 > need {
+                    a.live_reach.insert(entry.1, entry.0);
+                }
                 entry.1
             }
             None => {
@@ -307,7 +314,7 @@ impl PageStore {
                 a.next - 1
             }
         };
-        if std::env::var_os("TURTLEKV_DEBUG").is_some() {
+        if crate::debug_enabled() {
             eprintln!("alloc page {id} -> {class}:{slot}");
         }
         Ok(PagePtr { id, class, slot, len: len as u32, meta_off })
@@ -414,11 +421,11 @@ impl PageStore {
         {
             let mut alloc = self.alloc.lock();
             for ptr in freed {
-                if std::env::var_os("TURTLEKV_DEBUG").is_some() {
+                if crate::debug_enabled() {
                     eprintln!("free page {} at {}:{}", ptr.id, ptr.class, ptr.slot);
                 }
                 let a = &mut alloc[ptr.class as usize];
-                let reach = blocks(ptr.len as u64);
+                let reach = a.live_reach.remove(&ptr.slot).unwrap_or(0).max(blocks(ptr.len as u64));
                 let inserted = a.free.insert((reach, ptr.slot));
                 debug_assert!(inserted, "double free of {ptr:?}");
                 a.unpunched.insert(ptr.slot, (reach, round));
@@ -1087,6 +1094,46 @@ mod tests {
         // A blob as long as the kept slot's takes the one still free.
         let exact = write(7, 16);
         assert!(exact.slot != fits.slot && (exact.slot == slots[2].slot || exact.slot == slots[3].slot));
+    }
+
+    /// Reusing a blob slot for a shorter blob within REUSE_SLACK leaves the
+    /// tail blocks allocated on disk until the slot is punched, so freeing the
+    /// shorter blob must preserve the slot's high-water reach instead of
+    /// ratcheting it downward and under-counting `keep_free`.
+    #[test]
+    fn reused_shorter_blob_slot_preserves_high_water_reach() {
+        let disk: Arc<dyn Storage> = Arc::new(SimStorage::new(2, FaultConfig::default()));
+        let block = DIRECT_ALIGN as u64;
+        // Budget holds one 16-block slot, but NOT a 16-block slot plus a 14-block slot.
+        let store = PageStore::open_blobs(disk, &[], 29 * block).unwrap();
+        let write = |id, blocks: u64| {
+            let image = vec![id as u8; (blocks * block) as usize];
+            let ptr = store.allocate(id, image.len() as u64, 0).unwrap();
+            store.write(&ptr, &image, usize::MAX, &|_| {}).unwrap();
+            ptr
+        };
+        let b16 = write(1, 16);
+        store.free([b16]);
+        store.reclaim();
+        // A 15-block blob reuses the 16-block slot (within 1/8 slack), leaving
+        // the 16th block allocated on disk.
+        let b15 = write(2, 15);
+        assert_eq!(b15.slot, b16.slot);
+        store.free([b15]);
+        store.reclaim();
+        // A 14-block blob (slack = 1 -> max reach 15) must NOT ratchet the
+        // 16-block slot down further; it allocates a fresh slot.
+        let b14 = write(3, 14);
+        assert_ne!(b14.slot, b16.slot);
+        // Freeing b14 puts total unpunched reach at 16 + 14 = 30 blocks,
+        // exceeding the 29-block budget (would have been miscounted as 15 + 14
+        // = 29 without high-water tracking), so the older 16-block slot is
+        // punched after PUNCH_AFTER reclaims.
+        store.free([b14]);
+        for _ in 0..=PUNCH_AFTER {
+            store.reclaim();
+        }
+        assert!(store.read(&b16, 0, b16.len as u64).unwrap().iter().all(|&x| x == 0));
     }
 
     #[test]
