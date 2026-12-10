@@ -424,6 +424,9 @@ pub struct PageIo {
     /// at most [`MAX_CACHED_BLOB`], and an eighth of a cache shard, so one
     /// value displaces little of what its shard holds.
     cached_blob: u64,
+    /// Exclusive lock on the store's storage. Declared last so arena files and
+    /// caches drop before the lock is released.
+    _lock: Option<crate::storage::Lock>,
 }
 
 /// Share of a page that a block compressing at the learned ratio fills,
@@ -470,7 +473,16 @@ impl PageIo {
             max_write_buf: (max_image + max_image / 8) as usize + (2 << 20),
             block_target: AtomicUsize::new(BLOCK_SIZE),
             cached_blob: (cache_bytes / shards as u64 / 8).min(MAX_CACHED_BLOB),
+            _lock: None,
         }
+    }
+
+    /// Attaches the store's exclusive storage lock so it stays held until the
+    /// last handle referencing this `PageIo` (including snapshots, iterators,
+    /// and backups) drops.
+    pub fn with_lock(mut self, lock: crate::storage::Lock) -> Self {
+        self._lock = Some(lock);
+        self
     }
 
     /// A builder for a page this store will write, its blocks laid out for

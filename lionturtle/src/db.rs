@@ -893,11 +893,12 @@ impl Db {
     /// Opens the store in `storage`, creating it if empty, and recovers the
     /// last checkpoint plus every logged write after it.
     pub fn open(storage: Arc<dyn Storage>, opts: Options) -> Result<Self> {
+        let lock = storage.lock()?;
         let sb = match Superblock::load(&*storage) {
             Ok(Some(sb)) => sb,
             // Creating the superblock is the first durable step of a new
             // store. If nothing else exists, a crash interrupted creation.
-            Ok(None) | Err(Error::Corruption(_)) if storage.list()?.iter().all(|n| n == "superblock") => {
+            Ok(None) | Err(Error::Corruption(_)) if storage.list()?.iter().all(|n| n == "superblock" || n == crate::storage::LOCK_FILE) => {
                 let sb = Superblock { next_page_id: 1, ..Default::default() };
                 sb.create(&*storage)?;
                 sb
@@ -974,13 +975,16 @@ impl Db {
         let logged: Vec<BlobPtr> = replayed.blobs.lock().iter().map(|&(_, blob)| blob).collect();
         let live_vec: Vec<PagePtr> = live.iter().copied().collect();
         let live_blobs: Vec<PagePtr> = blobs.counts.keys().chain(&logged).map(BlobPtr::page_ptr).collect();
-        let io = Arc::new(PageIo::new(
-            PageStore::open(storage.clone(), &live_vec)?,
-            PageStore::open_blobs(storage.clone(), &live_blobs, FREE_BLOB_MEMTABLES * opts.memtable_limit())?,
-            opts.cache_bytes,
-            max_image,
-            opts.compression,
-        ));
+        let io = Arc::new(
+            PageIo::new(
+                PageStore::open(storage.clone(), &live_vec)?,
+                PageStore::open_blobs(storage.clone(), &live_blobs, FREE_BLOB_MEMTABLES * opts.memtable_limit())?,
+                opts.cache_bytes,
+                max_image,
+                opts.compression,
+            )
+            .with_lock(lock),
+        );
         io.store.punch_free();
         io.blobs.punch_free();
         io.counters.blobs_live.store(blobs.counts.len() as u64, Relaxed);
