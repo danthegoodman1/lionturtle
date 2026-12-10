@@ -615,6 +615,9 @@ impl Drop for Epoch {
             for ptr in &garbage.pages {
                 self.io.evict(ptr.id);
             }
+            for ptr in &garbage.blobs {
+                self.io.evict_blob(ptr.id);
+            }
             self.io.store.free(garbage.pages);
             self.io.blobs.free(garbage.blobs);
             let Some(arc) = next else { break };
@@ -1065,7 +1068,7 @@ impl Db {
                 storage.sync_dir()?;
             }
             storage.open(&wal::segment_name(id), false)?.sync_data()?;
-            if std::env::var_os("TURTLEKV_DEBUG").is_some() {
+            if crate::debug_enabled() {
                 eprintln!("recovery: sb {sb:?}, segment {id}: {} -> {} {:?}", last_seq, r.last_seq, r.end);
             }
             last_seq = r.last_seq;
@@ -2342,7 +2345,7 @@ impl Inner {
             next_blob_id: durable.sb.next_blob_id,
         };
         sb.store(&*self.storage)?;
-        if std::env::var_os("TURTLEKV_DEBUG").is_some() {
+        if crate::debug_enabled() {
             eprintln!("commit {sb:?}");
         }
 
