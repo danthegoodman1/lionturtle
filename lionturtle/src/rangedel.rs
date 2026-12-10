@@ -293,7 +293,10 @@ impl RangeDeletes {
     /// The newest delete `view` sees that covers `key`; 0 for none.
     #[inline]
     pub fn covering(&self, key: &[u8], view: View) -> u64 {
-        match self.load() {
+        if self.is_empty() {
+            return 0;
+        }
+        match self.index.load().as_deref() {
             Some(i) => i.covering(key, view),
             None => 0,
         }
