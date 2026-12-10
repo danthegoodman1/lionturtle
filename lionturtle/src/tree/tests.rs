@@ -137,3 +137,137 @@ fn random_batches_match_model() {
         run(seed, cfg, 400);
     }
 }
+
+/// Emptying the sole leaf of two nodes must give each empty leaf a distinct
+/// page id so `write_tree` and `load_tree` do not collide on `PageId(0)`.
+#[test]
+fn emptied_only_children_get_unique_page_ids() {
+    let cfg = TreeConfig {
+        leaf_size: 512,
+        max_pivots: 4,
+        min_pivots: 2,
+        max_segments: 4,
+        max_levels: 1,
+        filter_bits: 8,
+        merge_readahead: 4096,
+        parallel: false,
+    };
+    let mut h = Harness::new(cfg);
+
+    // Build two height-1 internal nodes under a height-2 root, each with a
+    // single leaf child holding one key, plus a buffer segment so they stay
+    // non-empty nodes.
+    let make_single_child_node = |ctx: &Ctx, lo: &[u8], hi: Option<&[u8]>, k: &[u8]| -> Subtree {
+        let leaf = Arc::new(DataPage::unwritten(page_from_entries(ctx.new_page_id(), [EntryRef::new(k, Some(b"val"))], 8)));
+        let node = Node {
+            height: 1,
+            pivots: vec![Bytes::copy_from_slice(lo)],
+            hi: hi.map(Bytes::copy_from_slice),
+            children: vec![Subtree::Leaf(leaf)],
+            pending: vec![0],
+            levels: vec![Vec::new(); ctx.cfg.max_levels],
+            ptr: OnceLock::new(),
+        };
+        Subtree::Node(Arc::new(node))
+    };
+
+    let left = make_single_child_node(&h.ctx(), b"", Some(b"m"), b"a");
+    let right = make_single_child_node(&h.ctx(), b"m", None, b"z");
+    let root = Node {
+        height: 2,
+        pivots: vec![Bytes::new(), Bytes::from_static(b"m")],
+        hi: None,
+        children: vec![left, right],
+        pending: vec![0, 0],
+        levels: vec![Vec::new(); h.cfg.max_levels],
+        ptr: OnceLock::new(),
+    };
+    h.root = Some(Subtree::Node(Arc::new(root)));
+    h.model.insert(b"a".to_vec(), b"val".to_vec());
+    h.model.insert(b"z".to_vec(), b"val".to_vec());
+
+    // Delete both keys and flush both subtrees down to their sole leaves,
+    // exercising `replace_child` on `node.children.len() == 1` twice.
+    let mut ops = BTreeMap::new();
+    ops.insert(b"a".to_vec(), None);
+    ops.insert(b"z".to_vec(), None);
+    h.apply(&ops);
+    // Keep pushing tombstones so both height-1 children flush their buffers
+    // into their sole leaves and empty them.
+    for i in 0..8 {
+        let mut del = BTreeMap::new();
+        del.insert(format!("a{i}").into_bytes(), None);
+        del.insert(format!("z{i}").into_bytes(), None);
+        h.apply(&del);
+    }
+
+    // Even before calling `write_tree`, directly exercise `replace_child` on
+    // two 1-child nodes to verify unique non-zero IDs.
+    let mut n1 = Node {
+        height: 1,
+        pivots: vec![Bytes::new()],
+        hi: Some(Bytes::from_static(b"m")),
+        children: vec![Subtree::Leaf(Arc::new(DataPage::unwritten(PageBuilder::new(h.ctx().new_page_id()).finish(0))))],
+        pending: vec![0],
+        levels: vec![Vec::new(); h.cfg.max_levels],
+        ptr: OnceLock::new(),
+    };
+    let mut n2 = Node {
+        height: 1,
+        pivots: vec![Bytes::from_static(b"m")],
+        hi: None,
+        children: vec![Subtree::Leaf(Arc::new(DataPage::unwritten(PageBuilder::new(h.ctx().new_page_id()).finish(0))))],
+        pending: vec![0],
+        levels: vec![Vec::new(); h.cfg.max_levels],
+        ptr: OnceLock::new(),
+    };
+    replace_child(&h.ctx(), &mut n1, 0, Vec::new());
+    replace_child(&h.ctx(), &mut n2, 0, Vec::new());
+    let id1 = match &n1.children[0] {
+        Subtree::Leaf(p) => p.id(),
+        Subtree::Node(_) => unreachable!(),
+    };
+    let id2 = match &n2.children[0] {
+        Subtree::Leaf(p) => p.id(),
+        Subtree::Node(_) => unreachable!(),
+    };
+    assert_ne!(id1, 0);
+    assert_ne!(id2, 0);
+    assert_ne!(id1, id2);
+    let combined = Subtree::Node(Arc::new(Node {
+        height: 2,
+        pivots: vec![Bytes::new(), Bytes::from_static(b"m")],
+        hi: None,
+        children: vec![Subtree::Node(Arc::new(n1)), Subtree::Node(Arc::new(n2))],
+        pending: vec![0, 0],
+        levels: vec![Vec::new(); h.cfg.max_levels],
+        ptr: OnceLock::new(),
+    }));
+    h.root = Some(combined);
+    h.checkpoint_and_reload();
+    check_invariants(&h.io, &h.cfg, h.root.as_ref().unwrap()).unwrap();
+}
+
+/// A leaf holding a single value larger than `2 * leaf_size` (e.g. when
+/// `blob_threshold` is raised or disabled) is structurally valid and must
+/// pass `check_invariants`.
+#[test]
+fn single_oversized_inline_value_passes_invariants() {
+    let cfg = TreeConfig {
+        leaf_size: 4 << 10,
+        max_pivots: 4,
+        min_pivots: 2,
+        max_segments: 4,
+        max_levels: 2,
+        filter_bits: 8,
+        merge_readahead: 4096,
+        parallel: false,
+    };
+    let mut h = Harness::new(cfg);
+    let mut ops = BTreeMap::new();
+    // Larger than `2 * leaf_size + 2 * BLOCK_SIZE` (16 KiB).
+    ops.insert(b"big".to_vec(), Some(vec![b'x'; 24 << 10]));
+    h.apply(&ops);
+    h.checkpoint_and_reload();
+    check_invariants(&h.io, &h.cfg, h.root.as_ref().unwrap()).unwrap();
+}
