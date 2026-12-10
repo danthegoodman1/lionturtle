@@ -582,11 +582,18 @@ impl Read for Backup {
 
 impl Drop for Backup {
     fn drop(&mut self) {
-        for image in &self.images[self.next..] {
-            let slot = image.slot();
-            let store = if matches!(image, Image::Blob(_)) { &self.io.blobs } else { &self.io.store };
-            store.unpin(slot.class, slot.slot);
+        let remaining = &self.images[self.next..];
+        if remaining.is_empty() {
+            return;
         }
+        self.io.store.unpin_many(remaining.iter().filter(|i| !matches!(i, Image::Blob(_))).map(|i| {
+            let slot = i.slot();
+            (slot.class, slot.slot)
+        }));
+        self.io.blobs.unpin_many(remaining.iter().filter(|i| matches!(i, Image::Blob(_))).map(|i| {
+            let slot = i.slot();
+            (slot.class, slot.slot)
+        }));
     }
 }
 
