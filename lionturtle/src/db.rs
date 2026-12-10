@@ -156,6 +156,34 @@ impl Default for Options {
 }
 
 impl Options {
+    fn validate(&self) -> Result<()> {
+        let invalid = |msg: &str| Error::InvalidArgument(msg.into());
+        if self.max_frozen == 0 {
+            return Err(invalid("max_frozen must be at least 1"));
+        }
+        let max_slot = crate::pagestore::MIN_SLOT << (crate::pagestore::CLASSES - 1);
+        let max_leaf = max_slot / 4;
+        if self.tree.leaf_size == 0 || self.tree.leaf_size > max_leaf {
+            return Err(invalid("tree.leaf_size must be between 1 and 512 MiB"));
+        }
+        if self.checkpoint_distance.max(1).checked_mul(self.tree.leaf_size).is_none() {
+            return Err(invalid("checkpoint_distance * tree.leaf_size overflows"));
+        }
+        if self.tree.max_levels == 0 {
+            return Err(invalid("tree.max_levels must be at least 1"));
+        }
+        if self.tree.min_pivots == 0 {
+            return Err(invalid("tree.min_pivots must be at least 1"));
+        }
+        if self.tree.max_pivots < 2.max(self.tree.min_pivots.saturating_mul(2)) {
+            return Err(invalid("tree.max_pivots must be at least max(2, 2 * tree.min_pivots)"));
+        }
+        if self.tree.max_segments == 0 {
+            return Err(invalid("tree.max_segments must be at least 1"));
+        }
+        Ok(())
+    }
+
     fn memtable_limit(&self) -> u64 {
         self.checkpoint_distance.max(1) * self.tree.leaf_size
     }
@@ -893,6 +921,7 @@ impl Db {
     /// Opens the store in `storage`, creating it if empty, and recovers the
     /// last checkpoint plus every logged write after it.
     pub fn open(storage: Arc<dyn Storage>, opts: Options) -> Result<Self> {
+        opts.validate()?;
         let lock = storage.lock()?;
         let sb = match Superblock::load(&*storage) {
             Ok(Some(sb)) => sb,
@@ -1012,13 +1041,17 @@ impl Db {
         let live_versions = Arc::new(AtomicUsize::new(0));
         let version =
             Version { active: active.clone(), frozen, tree: root, _epoch: epoch.clone(), _live: LiveVersion::new(&live_versions) };
-        let merge_pool = (opts.tree.parallel && opts.merge_threads > 0).then(|| {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(opts.merge_threads)
-                .thread_name(|i| format!("lionturtle-merge-{i}"))
-                .build()
-                .expect("build merge pool")
-        });
+        let merge_pool = if opts.tree.parallel && opts.merge_threads > 0 {
+            Some(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(opts.merge_threads)
+                    .thread_name(|i| format!("lionturtle-merge-{i}"))
+                    .build()
+                    .map_err(std::io::Error::other)?,
+            )
+        } else {
+            None
+        };
         let inner = Arc::new(Inner {
             storage,
             next_page_id: AtomicU64::new(sb.next_page_id),
@@ -1064,10 +1097,22 @@ impl Db {
         if inner.opts.background {
             let prepare = inner.opts.preallocate_log.then_some(("lionturtle-log", Stage::PrepareLog));
             for (name, stage) in [("lionturtle-apply", Stage::Apply), ("lionturtle-commit", Stage::Commit)].into_iter().chain(prepare) {
-                let inner = inner.clone();
-                workers.push(
-                    std::thread::Builder::new().name(name.into()).spawn(move || inner.stage_loop(stage)).expect("spawn checkpoint thread"),
-                );
+                let inner_clone = inner.clone();
+                match std::thread::Builder::new().name(name.into()).spawn(move || inner_clone.stage_loop(stage)) {
+                    Ok(handle) => workers.push(handle),
+                    Err(e) => {
+                        inner.shutdown.store(true, SeqCst);
+                        inner.io.pacer.shutdown();
+                        {
+                            let _g = inner.signal_lock.lock();
+                            inner.signal.notify_all();
+                        }
+                        for w in workers {
+                            let _ = w.join();
+                        }
+                        return Err(e.into());
+                    }
+                }
             }
         }
         Ok(Self { inner, workers })
@@ -1435,26 +1480,42 @@ impl Inner {
         if ops.is_empty() {
             return Ok(());
         }
+        if u32::try_from(ops.len()).is_err() {
+            return Err(Error::InvalidArgument("too many ops in write batch".into()));
+        }
         let threshold = self.opts.blob_threshold;
+        // Count (4) + ops + first_seq (8) must fit in the WAL record's u32 length.
+        let mut wal_body_len: u64 = 12;
         let (mut entry_bytes, mut user_bytes, mut ranges, mut large) = (0, 0, false, false);
         for op in ops {
             let op = op.op();
-            let (key, value) = match op {
+            let (key, value, op_wal) = match op {
                 OpRef::Put(key, value) => {
-                    large |= value.len() >= threshold;
-                    (key.len(), value.len())
+                    let is_blob = value.len() >= threshold;
+                    large |= is_blob;
+                    let op_wal = if is_blob {
+                        1 + 4 + key.len() as u64 + BlobPtr::ENCODED_LEN as u64
+                    } else {
+                        1 + 4 + key.len() as u64 + 4 + value.len() as u64
+                    };
+                    (key.len(), value.len(), op_wal)
                 }
-                OpRef::Delete(key) => (key.len(), 0),
+                OpRef::Delete(key) => (key.len(), 0, 1 + 4 + key.len() as u64),
                 OpRef::DeleteRange(start, end) => {
                     ranges = true;
                     if end.is_some_and(|e| e.len() > MAX_KEY_LEN) {
                         return Err(Error::InvalidArgument("range end too large".into()));
                     }
-                    (start.len(), end.map_or(0, <[u8]>::len))
+                    let op_wal = 1 + 4 + start.len() as u64 + 1 + end.map_or(0, |e| 4 + e.len() as u64);
+                    (start.len(), end.map_or(0, <[u8]>::len), op_wal)
                 }
             };
             if key > MAX_KEY_LEN || value > MAX_VALUE_LEN {
                 return Err(Error::InvalidArgument("key or value too large".into()));
+            }
+            wal_body_len = wal_body_len.saturating_add(op_wal);
+            if wal_body_len > u32::MAX as u64 {
+                return Err(Error::InvalidArgument("write batch exceeds maximum WAL record size".into()));
             }
             entry_bytes += op_entry_bytes(op);
             user_bytes += (key + value) as u64;
