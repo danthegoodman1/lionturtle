@@ -14,6 +14,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 pub use crate::types::cmp_keys;
+use crate::types::key_prefix;
 
 #[inline]
 fn keys_equal(a: &[u8], b: &[u8]) -> bool {
@@ -224,9 +225,61 @@ pub struct LevelCursor {
     current: Option<PageCursor>,
 }
 
+/// The subslice of sorted, disjoint segments in `level` whose key range may
+/// overlap `[lo, hi)`.
+pub fn level_overlapping<'a>(level: &'a [Segment], lo: &[u8], hi: Option<&[u8]>) -> &'a [Segment] {
+    if level.is_empty() {
+        return &[];
+    }
+    let start = level.partition_point(|s| {
+        s.page.meta.n_items == 0 || cmp_keys(s.page.meta.max_key(), lo).is_lt() || s.hi.as_ref().is_some_and(|h| cmp_keys(h, lo).is_le())
+    });
+    let rest = &level[start..];
+    match hi {
+        None => rest,
+        Some(hi) => {
+            let end = rest.partition_point(|s| cmp_keys(s.min_key(), hi).is_lt());
+            &rest[..end]
+        }
+    }
+}
+
 impl LevelCursor {
+    pub fn open_source(io: &PageIo, level: &[Segment], lo: &[u8], hi: Option<&Bytes>, mode: ReadMode) -> Result<Option<Source>> {
+        let hi_slice = hi.map(|h| &h[..]);
+        let candidates = level_overlapping(level, lo, hi_slice);
+        let mut first: Option<&Segment> = None;
+        let mut many: Option<Vec<Segment>> = None;
+        for s in candidates {
+            if !s.overlaps(lo, hi_slice) || !s.may_hold_live(lo, hi_slice) {
+                continue;
+            }
+            if let Some(v) = many.as_mut() {
+                v.push(s.clone());
+            } else if let Some(prev) = first {
+                many = Some(vec![prev.clone(), s.clone()]);
+            } else {
+                first = Some(s);
+            }
+        }
+        if let Some(segments) = many {
+            let mut c = Self { segments, next: 0, lo: Bytes::copy_from_slice(lo), hi: hi.cloned(), mode, current: None };
+            c.open_next(io)?;
+            return Ok(c.peek().is_some().then_some(Source::Level(c)));
+        }
+        let Some(seg) = first else { return Ok(None) };
+        let seg_lo = if cmp_keys(&seg.lo, lo).is_gt() { &seg.lo[..] } else { lo };
+        let seg_hi = match (seg.hi.as_ref(), hi) {
+            (None, h) | (h, None) => h.cloned(),
+            (Some(a), Some(b)) => Some(if cmp_keys(a, b).is_lt() { a.clone() } else { b.clone() }),
+        };
+        let cursor = PageCursor::new(io, seg.page.clone(), seg_lo, seg_hi, seg.dead.clone(), mode)?;
+        Ok(cursor.peek().is_some().then_some(Source::Page(cursor)))
+    }
+
     pub fn new(io: &PageIo, level: &[Segment], lo: &[u8], hi: Option<&[u8]>, mode: ReadMode) -> Result<Self> {
-        let segments: Vec<Segment> = level.iter().filter(|s| s.overlaps(lo, hi) && s.may_hold_live(lo, hi)).cloned().collect();
+        let segments: Vec<Segment> =
+            level_overlapping(level, lo, hi).iter().filter(|s| s.overlaps(lo, hi) && s.may_hold_live(lo, hi)).cloned().collect();
         let mut c = Self { segments, next: 0, lo: Bytes::copy_from_slice(lo), hi: hi.map(Bytes::copy_from_slice), mode, current: None };
         c.open_next(io)?;
         Ok(c)
@@ -302,38 +355,121 @@ impl Source {
     }
 }
 
+/// Inline tournament capacity (handles height-3 trees with 4 levels + leaf =
+/// 13 sources without any heap allocation for `prefixes` or `tree`).
+const INLINE_SLOTS: usize = 16;
+
+enum Tournament {
+    Inline { prefixes: [u64; INLINE_SLOTS], tree: [u16; 2 * INLINE_SLOTS] },
+    Heap { prefixes: Vec<u64>, tree: Vec<u16> },
+}
+
+impl Tournament {
+    #[inline]
+    fn slices(&self) -> (&[u64], &[u16]) {
+        match self {
+            Tournament::Inline { prefixes, tree } => (prefixes, tree),
+            Tournament::Heap { prefixes, tree } => (prefixes, tree),
+        }
+    }
+
+    #[inline]
+    fn slices_mut(&mut self) -> (&mut [u64], &mut [u16]) {
+        match self {
+            Tournament::Inline { prefixes, tree } => (prefixes, tree),
+            Tournament::Heap { prefixes, tree } => (prefixes, tree),
+        }
+    }
+}
+
 /// Merges sources ordered newest first: for each key, the newest source's
 /// entry wins and older entries for the key are skipped.
 pub struct Merger {
     sources: Vec<Source>,
+    tournament: Tournament,
+    size: usize,
     winner: Option<usize>,
+}
+
+const EMPTY_SLOT: u16 = u16::MAX;
+
+#[inline]
+fn source_prefix(s: &Source) -> u64 {
+    s.peek().map_or(u64::MAX, |e| key_prefix(e.key))
+}
+
+#[inline]
+fn is_better(sources: &[Source], prefixes: &[u64], a: usize, b: usize) -> bool {
+    let (pa, pb) = (prefixes[a], prefixes[b]);
+    if pa != pb {
+        return pa < pb;
+    }
+    let sa = sources.get(a).and_then(Source::peek);
+    let sb = sources.get(b).and_then(Source::peek);
+    match (sa, sb) {
+        (Some(ea), Some(eb)) => match cmp_keys(ea.key, eb.key) {
+            Ordering::Less => true,
+            Ordering::Greater => false,
+            Ordering::Equal => a < b,
+        },
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
 }
 
 impl Merger {
     pub fn new(mut sources: Vec<Source>) -> Self {
         // Sources that start out empty never contribute; dropping them keeps
-        // each pick short. Order, which encodes recency, is preserved.
+        // the tournament small. Order, which encodes recency, is preserved.
         sources.retain(|s| s.peek().is_some());
-        let mut m = Self { sources, winner: None };
-        m.pick();
-        m
+        let n = sources.len();
+        if n <= 1 {
+            return Self {
+                sources,
+                tournament: Tournament::Inline { prefixes: [u64::MAX; INLINE_SLOTS], tree: [EMPTY_SLOT; 2 * INLINE_SLOTS] },
+                size: 0,
+                winner: (n == 1).then_some(0),
+            };
+        }
+        debug_assert!(n < EMPTY_SLOT as usize);
+        let size = n.next_power_of_two();
+        let mut tournament = if size <= INLINE_SLOTS {
+            Tournament::Inline { prefixes: [u64::MAX; INLINE_SLOTS], tree: [EMPTY_SLOT; 2 * INLINE_SLOTS] }
+        } else {
+            Tournament::Heap { prefixes: vec![u64::MAX; size], tree: vec![EMPTY_SLOT; 2 * size] }
+        };
+        let (prefixes, tree) = tournament.slices_mut();
+        for (i, s) in sources.iter().enumerate() {
+            prefixes[i] = source_prefix(s);
+        }
+        for i in 0..size {
+            tree[size + i] = i as u16;
+        }
+        for p in (1..size).rev() {
+            let l = tree[p << 1] as usize;
+            let r = tree[(p << 1) | 1] as usize;
+            tree[p] = if is_better(&sources, prefixes, l, r) { l as u16 } else { r as u16 };
+        }
+        let w = tree[1] as usize;
+        let winner = (w < n && sources[w].peek().is_some()).then_some(w);
+        Self { sources, tournament, size, winner }
+    }
+
+    #[inline]
+    fn replay(&mut self, i: usize) {
+        let (prefixes, tree) = self.tournament.slices_mut();
+        let mut p = (self.size + i) >> 1;
+        while p > 0 {
+            let l = tree[p << 1] as usize;
+            let r = tree[(p << 1) | 1] as usize;
+            tree[p] = if is_better(&self.sources, prefixes, l, r) { l as u16 } else { r as u16 };
+            p >>= 1;
+        }
     }
 
     /// The current entry as slices sharing its block's buffer.
     pub fn peek_owned(&self) -> Option<(Bytes, Option<Bytes>)> {
         self.sources[self.winner?].peek_owned()
-    }
-
-    fn pick(&mut self) {
-        let mut best: Option<(usize, &[u8])> = None;
-        for (i, s) in self.sources.iter().enumerate() {
-            if let Some(e) = s.peek()
-                && best.is_none_or(|(_, k)| cmp_keys(e.key, k) == Ordering::Less)
-            {
-                best = Some((i, e.key));
-            }
-        }
-        self.winner = best.map(|(i, _)| i);
     }
 
     #[inline]
@@ -343,29 +479,110 @@ impl Merger {
 
     pub fn advance(&mut self, io: &PageIo) -> Result<()> {
         let Some(w) = self.winner else { return Ok(()) };
-        // Each source is strictly increasing, so at most one entry per older
-        // source shares the winner's key.
-        for j in 0..self.sources.len() {
-            if j == w {
+        if self.sources.len() == 1 {
+            self.sources[0].advance(io)?;
+            if self.sources[0].peek().is_none() {
+                self.winner = None;
+            }
+            return Ok(());
+        }
+        let wp = self.tournament.slices().0[w];
+        // Only older sources (`j > w`) can tie `w`'s key (tie-breaking favors
+        // smaller indices), and only when their 8-byte key prefix matches `wp`.
+        for j in w + 1..self.sources.len() {
+            if self.tournament.slices().0[j] != wp {
                 continue;
             }
-            let (winner, other) = if j < w {
-                let (l, r) = self.sources.split_at_mut(w);
-                (&r[0], &mut l[j])
-            } else {
-                let (l, r) = self.sources.split_at_mut(j);
-                (&l[w], &mut r[0])
-            };
-            let same = match (other.peek(), winner.peek()) {
-                (Some(o), Some(k)) => keys_equal(o.key, k.key),
+            let (l, r) = self.sources.split_at_mut(j);
+            let same = match (l[w].peek(), r[0].peek()) {
+                (Some(wk), Some(ok)) => keys_equal(wk.key, ok.key),
                 _ => false,
             };
             if same {
-                other.advance(io)?;
+                r[0].advance(io)?;
+                self.tournament.slices_mut().0[j] = source_prefix(&r[0]);
+                self.replay(j);
             }
         }
         self.sources[w].advance(io)?;
-        self.pick();
+        self.tournament.slices_mut().0[w] = source_prefix(&self.sources[w]);
+        self.replay(w);
+        let next = self.tournament.slices().1[1] as usize;
+        self.winner = (next < self.sources.len() && self.sources[next].peek().is_some()).then_some(next);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::page::Compression;
+    use crate::sim::{FaultConfig, Rng, SimStorage};
+    use crate::tree::page_from_entries;
+    use std::collections::BTreeMap;
+
+    /// Tournament `Merger` must match a brute-force reference merge across
+    /// inline (`<= 16`) and heap (`> 16`) source counts, duplicate keys across
+    /// multiple sources, short keys, and `0xff`-prefixed edge keys.
+    #[test]
+    fn merger_matches_reference_across_source_counts_and_edge_keys() {
+        let disk = Arc::new(SimStorage::new(42, FaultConfig::default()));
+        let io = PageIo::open(disk, 1 << 20, 1 << 16, Compression::None).unwrap();
+        let mut rng = Rng::new(777);
+        let mut next_id = 1u64;
+
+        let edge_keys: Vec<Vec<u8>> = vec![
+            b"".to_vec(),
+            b"a".to_vec(),
+            b"a\0".to_vec(),
+            b"aaaaaaaa".to_vec(),
+            b"aaaaaaaa1".to_vec(),
+            vec![0xff; 7],
+            vec![0xff; 8],
+            vec![0xff; 10],
+        ];
+
+        for n_sources in [0usize, 1, 2, 3, 5, 8, 13, 16, 17, 24] {
+            let mut pool: Vec<Vec<u8>> = edge_keys.clone();
+            for i in 0..80u32 {
+                let mut k = format!("k{:06}", i).into_bytes();
+                if i % 5 == 0 {
+                    k.extend_from_slice(b"-suffix");
+                }
+                pool.push(k);
+            }
+            pool.sort();
+            pool.dedup();
+
+            // Build `n_sources` sorted runs (newest first); reference keeps
+            // first (newest) entry per key, including tombstones.
+            let mut expected: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+            let mut sources = Vec::with_capacity(n_sources);
+            for s in 0..n_sources {
+                let mut entries: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+                for k in &pool {
+                    if rng.chance(0.35) {
+                        let val = if rng.chance(0.2) { None } else { Some(format!("s{s}").into_bytes()) };
+                        expected.entry(k.clone()).or_insert_with(|| val.clone());
+                        entries.push((k.clone(), val));
+                    }
+                }
+                let id = next_id;
+                next_id += 1;
+                let refs: Vec<EntryRef<'_>> = entries.iter().map(|(k, v)| EntryRef::new(k, v.as_deref())).collect();
+                let page = Arc::new(DataPage::unwritten(page_from_entries(id, refs, 8)));
+                let cur = PageCursor::new(&io, page, b"", None, KeyRanges::new(), ReadMode::Cached).unwrap();
+                sources.push(Source::Page(cur));
+            }
+
+            let mut merger = Merger::new(sources);
+            let mut got = Vec::new();
+            while let Some(e) = merger.peek() {
+                got.push((e.key.to_vec(), e.value.map(|v| v.to_vec())));
+                merger.advance(&io).unwrap();
+            }
+            let want: Vec<_> = expected.into_iter().collect();
+            assert_eq!(got, want, "mismatch for {n_sources} sources");
+        }
     }
 }

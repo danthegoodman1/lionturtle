@@ -38,7 +38,7 @@ use crate::pagestore::PagePtr;
 use crate::types::{Value, cmp_keys, key_prefix};
 use bytes::Bytes;
 use codec::{Reader, put_bytes};
-use cursor::{LevelCursor, Merger, PageCursor, ReadMode, Source, merge_span};
+use cursor::{LevelCursor, Merger, PageCursor, ReadMode, Source, level_overlapping, merge_span};
 use io::{DataPage, PageIo};
 use ranges::KeyRanges;
 use std::collections::{HashMap, HashSet};
@@ -1113,7 +1113,7 @@ impl TreeScan {
             let mut first_blocks: Vec<(&DataPage, usize)> = Vec::new();
             for n in &path {
                 for level in &n.levels {
-                    let first = level.iter().find_map(|s| {
+                    let first = level_overlapping(level, &start, hi.as_deref()).iter().find_map(|s| {
                         let key = live_start(s, &start).filter(|k| hi.as_deref().is_none_or(|h| *k < h))?;
                         s.page.meta.find_block(key).map(|b| (&*s.page, b))
                     });
@@ -1136,13 +1136,18 @@ impl TreeScan {
             }
             io.prefetch(&first_blocks);
         }
-        let mut sources: Vec<Source> = Vec::new();
+        let mut sources: Vec<Source> = Vec::with_capacity(path.len() * 4 + 1);
         for n in &path {
             for level in &n.levels {
-                sources.push(Source::Level(LevelCursor::new(io, level, &start, hi.as_deref(), ReadMode::Cached)?));
+                if let Some(src) = LevelCursor::open_source(io, level, &start, hi.as_ref(), ReadMode::Cached)? {
+                    sources.push(src);
+                }
             }
         }
-        sources.push(Source::Page(PageCursor::new(io, leaf.clone(), &start, hi.clone(), KeyRanges::new(), ReadMode::Cached)?));
+        let leaf_cursor = PageCursor::new(io, leaf.clone(), &start, hi.clone(), KeyRanges::new(), ReadMode::Cached)?;
+        if leaf_cursor.peek().is_some() {
+            sources.push(Source::Page(leaf_cursor));
+        }
         self.merger = Some(Merger::new(sources));
         self.next_start = match (&hi, &self.end) {
             (Some(h), Some(e)) if h >= e => None,
@@ -1224,6 +1229,14 @@ impl TreeScan {
             self.next_start = None;
             return Ok(());
         };
+        if self.merger.is_none() {
+            if let Some(next) = &self.next_start
+                && cmp_keys(next, key).is_lt()
+            {
+                self.next_start = self.end.as_ref().is_none_or(|e| key < &e[..]).then(|| Bytes::copy_from_slice(key));
+            }
+            return Ok(());
+        }
         for _ in 0..STEPS {
             self.settle(io)?;
             match self.peek() {
