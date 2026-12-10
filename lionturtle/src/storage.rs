@@ -15,6 +15,18 @@ use std::sync::Arc;
 /// with [`Storage::open_direct`].
 pub const DIRECT_ALIGN: usize = 4096;
 
+/// Name of the exclusive lock file held while a store is open.
+pub const LOCK_FILE: &str = "LOCK";
+
+/// Exclusive lock on a [`Storage`], released when dropped.
+pub struct Lock(#[allow(dead_code)] Box<dyn std::any::Any + Send + Sync>);
+
+impl Lock {
+    pub fn new<T: Send + Sync + 'static>(guard: T) -> Self {
+        Self(Box::new(guard))
+    }
+}
+
 pub trait Storage: Send + Sync {
     /// Opens `name`, creating an empty file when `create` is set and none exists.
     fn open(&self, name: &str, create: bool) -> io::Result<Arc<dyn File>>;
@@ -30,6 +42,11 @@ pub trait Storage: Send + Sync {
     fn list(&self) -> io::Result<Vec<String>>;
     /// Makes earlier creations, removals and renames durable.
     fn sync_dir(&self) -> io::Result<()>;
+    /// Acquires a non-blocking exclusive lock on this storage, failing with
+    /// [`io::ErrorKind::WouldBlock`] if another open handle holds it.
+    fn lock(&self) -> io::Result<Lock> {
+        Ok(Lock::new(()))
+    }
     /// Whether scans should hand their prefetches to background threads.
     /// A Linux prefetch allocates its page cache in the calling thread, and
     /// under a memory limit each allocation may first have to reclaim memory.
@@ -136,11 +153,31 @@ impl Storage for FsStorage {
         std::fs::File::open(&self.dir)?.sync_all()
     }
 
+    fn lock(&self) -> io::Result<Lock> {
+        let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(self.dir.join(LOCK_FILE))?;
+        loop {
+            // SAFETY: `file` is an open file descriptor owned by this call.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(Lock::new(FsLock(file)));
+            }
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            if e.kind() == io::ErrorKind::WouldBlock {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "store is already open"));
+            }
+            return Err(e);
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn prefetch_in_background(&self) -> bool {
         true
     }
 }
+
+struct FsLock(#[allow(dead_code)] std::fs::File);
 
 struct FsFile(std::fs::File);
 

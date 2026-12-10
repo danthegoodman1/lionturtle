@@ -7,7 +7,7 @@
 //! and reads can return flipped bits, with configurable probabilities.
 
 use super::rng::Rng;
-use crate::storage::{File, Storage};
+use crate::storage::{File, Lock, Storage};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashSet};
 use std::io;
@@ -109,6 +109,8 @@ struct State {
     dir_log: Vec<DirOp>,
     /// Bumped by every crash; handles from an older generation stop working.
     generation: u64,
+    /// Generation currently holding the exclusive store lock, if any.
+    locked: Option<u64>,
     /// Mutating operations left before the disk goes down.
     crash_countdown: Option<u64>,
     down: bool,
@@ -153,6 +155,7 @@ impl SimStorage {
                 next_ino: 1,
                 dir_log: Vec::new(),
                 generation: 0,
+                locked: None,
                 crash_countdown: None,
                 down: false,
                 stats: IoStats::default(),
@@ -259,6 +262,7 @@ impl SimStorage {
             inode.durable_len = new_len;
         }
         state.generation += 1;
+        state.locked = None;
         state.down = false;
         state.crash_countdown = None;
     }
@@ -337,6 +341,31 @@ impl Storage for SimStorage {
         let live: HashSet<u64> = state.names.values().copied().collect();
         state.inodes.retain(|ino, _| live.contains(ino));
         Ok(())
+    }
+
+    fn lock(&self) -> io::Result<Lock> {
+        let mut state = self.state.lock();
+        let generation = state.generation;
+        state.check_up(generation)?;
+        if state.locked == Some(generation) {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "store is already open"));
+        }
+        state.locked = Some(generation);
+        Ok(Lock::new(SimLock { state: self.state.clone(), generation }))
+    }
+}
+
+struct SimLock {
+    state: Arc<Mutex<State>>,
+    generation: u64,
+}
+
+impl Drop for SimLock {
+    fn drop(&mut self) {
+        let mut state = self.state.lock();
+        if state.locked == Some(self.generation) {
+            state.locked = None;
+        }
     }
 }
 
