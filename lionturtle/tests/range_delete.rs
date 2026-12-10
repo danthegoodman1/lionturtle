@@ -486,3 +486,29 @@ fn random_histories_match_model() {
         );
     }
 }
+
+/// Scanning within a range-deleted span that is satisfied by newer memtable
+/// keys must not read blocks from the tree.
+#[test]
+fn scan_in_range_deleted_span_skips_tree_reads() {
+    let disk = SimStorage::new(19, FaultConfig::default());
+    let opts = Options { cache_bytes: 0, ..fixed_options() };
+    let db = Db::open(Arc::new(disk.clone()), opts.clone()).unwrap();
+    for i in 0..400u32 {
+        db.put(format!("k{i:05}").as_bytes(), &[b'v'; 120]).unwrap();
+    }
+    db.checkpoint().unwrap();
+    drop(db);
+
+    // Reopen with a cold cache so any tree read increments `block_reads`.
+    let db = Db::open(Arc::new(disk), opts).unwrap();
+    db.delete_range(b"k00000", Some(b"k00300")).unwrap();
+    for i in 0..20u32 {
+        db.put(format!("k{i:05}").as_bytes(), b"new").unwrap();
+    }
+    let before = db.stats().block_reads;
+    let rows = db.scan(b"k00000", Some(b"k00300"), 10).unwrap();
+    let after = db.stats().block_reads;
+    assert_eq!(rows.len(), 10);
+    assert_eq!(after, before, "scan in range-deleted span should not read tree blocks");
+}

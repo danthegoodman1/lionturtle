@@ -7,10 +7,17 @@
 
 use crate::types::cmp_keys;
 use bytes::Bytes;
+use std::sync::Arc;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Eq)]
 pub struct KeyRanges {
-    ranges: Vec<(Bytes, Option<Bytes>)>,
+    ranges: Option<Arc<Vec<(Bytes, Option<Bytes>)>>>,
+}
+
+impl PartialEq for KeyRanges {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
 }
 
 /// The smallest key greater than `key`.
@@ -38,20 +45,24 @@ impl KeyRanges {
         Self::default()
     }
 
+    fn from_vec(ranges: Vec<(Bytes, Option<Bytes>)>) -> Self {
+        Self { ranges: (!ranges.is_empty()).then(|| Arc::new(ranges)) }
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.ranges.is_empty()
+        self.as_slice().is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.ranges.len()
+        self.as_slice().len()
     }
 
     pub fn as_slice(&self) -> &[(Bytes, Option<Bytes>)] {
-        &self.ranges
+        self.ranges.as_deref().map_or(&[], Vec::as_slice)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &(Bytes, Option<Bytes>)> {
-        self.ranges.iter()
+        self.as_slice().iter()
     }
 
     /// Adds `[lo, hi)`.
@@ -59,27 +70,32 @@ impl KeyRanges {
         if hi.as_ref().is_some_and(|h| *h <= lo) {
             return;
         }
+        let ranges = Arc::make_mut(self.ranges.get_or_insert_with(|| Arc::new(Vec::new())));
         // First range that ends at or after `lo` (touching ranges merge).
-        let start = self.ranges.partition_point(|(_, h)| h.as_ref().is_some_and(|h| *h < lo));
+        let start = ranges.partition_point(|(_, h)| h.as_ref().is_some_and(|h| *h < lo));
         // One past the last range that starts at or before `hi`.
         let end = match &hi {
-            None => self.ranges.len(),
-            Some(h) => self.ranges.partition_point(|(l, _)| l <= h),
+            None => ranges.len(),
+            Some(h) => ranges.partition_point(|(l, _)| l <= h),
         };
         let (mut new_lo, mut new_hi) = (lo, hi);
         if start < end {
-            if self.ranges[start].0 < new_lo {
-                new_lo = self.ranges[start].0.clone();
+            if ranges[start].0 < new_lo {
+                new_lo = ranges[start].0.clone();
             }
-            new_hi = max_hi(new_hi, self.ranges[end - 1].1.clone());
+            new_hi = max_hi(new_hi, ranges[end - 1].1.clone());
         }
-        self.ranges.splice(start..end, [(new_lo, new_hi)]);
+        ranges.splice(start..end, [(new_lo, new_hi)]);
     }
 
     /// The interval containing `key`, if any.
     fn find(&self, key: &[u8]) -> Option<&(Bytes, Option<Bytes>)> {
-        let i = self.ranges.partition_point(|(l, _)| cmp_keys(l, key).is_le());
-        let r = self.ranges.get(i.checked_sub(1)?)?;
+        let ranges = self.as_slice();
+        if ranges.is_empty() {
+            return None;
+        }
+        let i = ranges.partition_point(|(l, _)| cmp_keys(l, key).is_le());
+        let r = ranges.get(i.checked_sub(1)?)?;
         r.1.as_ref().is_none_or(|h| cmp_keys(key, h).is_lt()).then_some(r)
     }
 
@@ -119,7 +135,7 @@ impl KeyRanges {
 
     /// The index of the first range that ends after `lo`.
     fn first_after(&self, lo: &[u8]) -> usize {
-        self.ranges.partition_point(|(_, h)| h.as_ref().is_some_and(|h| &h[..] <= lo))
+        self.as_slice().partition_point(|(_, h)| h.as_ref().is_some_and(|h| &h[..] <= lo))
     }
 
     /// Whether any key in `[lo, hi)` lies inside the set.
@@ -127,13 +143,21 @@ impl KeyRanges {
         if hi.is_some_and(|h| h <= lo) {
             return false;
         }
-        self.ranges.get(self.first_after(lo)).is_some_and(|(l, _)| hi.is_none_or(|hi| &l[..] < hi))
+        let ranges = self.as_slice();
+        if ranges.is_empty() {
+            return false;
+        }
+        ranges.get(self.first_after(lo)).is_some_and(|(l, _)| hi.is_none_or(|hi| &l[..] < hi))
     }
 
     /// The part of the set inside `[lo, hi)`.
     pub fn clip(&self, lo: &[u8], hi: Option<&[u8]>) -> KeyRanges {
-        let mut out = KeyRanges::new();
-        for (l, h) in &self.ranges[self.first_after(lo)..] {
+        let ranges = self.as_slice();
+        if ranges.is_empty() {
+            return KeyRanges::new();
+        }
+        let mut out = Vec::new();
+        for (l, h) in &ranges[self.first_after(lo)..] {
             if hi.is_some_and(|hi| hi <= &l[..]) {
                 break;
             }
@@ -145,10 +169,10 @@ impl KeyRanges {
                 (Some(h), Some(b)) => Some(if &h[..] < b { h.clone() } else { Bytes::copy_from_slice(b) }),
             };
             if nh.as_ref().is_none_or(|nh| nl < *nh) {
-                out.ranges.push((nl, nh));
+                out.push((nl, nh));
             }
         }
-        out
+        Self::from_vec(out)
     }
 
     /// The set of intervals given in order of their lower ends, joining
@@ -168,15 +192,19 @@ impl KeyRanges {
                 _ => out.push((l, h)),
             }
         }
-        Self { ranges: out }
+        Self::from_vec(out)
     }
 
     /// Adds every interval of `other`, in time linear in both sets.
     pub fn union(&mut self, other: &KeyRanges) {
-        if other.ranges.is_empty() {
+        if other.is_empty() {
             return;
         }
-        let (a, b) = (std::mem::take(&mut self.ranges), &other.ranges);
+        if self.is_empty() {
+            *self = other.clone();
+            return;
+        }
+        let (a, b) = (self.as_slice(), other.as_slice());
         let mut merged = Vec::with_capacity(a.len() + b.len());
         let (mut i, mut j) = (0, 0);
         while i < a.len() || j < b.len() {
@@ -192,19 +220,21 @@ impl KeyRanges {
     }
 
     pub fn check(&self) {
-        for w in self.ranges.windows(2) {
+        let ranges = self.as_slice();
+        for w in ranges.windows(2) {
             let (a, b) = (&w[0], &w[1]);
             assert!(a.1.as_ref().is_some_and(|h| *h < b.0), "ranges overlap or touch: {self:?}");
         }
-        for (l, h) in &self.ranges {
+        for (l, h) in ranges {
             assert!(h.as_ref().is_none_or(|h| l < h), "empty range in {self:?}");
         }
     }
 
     /// Encoded as `count: u32` then per range `lo_len: u32 | lo | has_hi: u8 | (hi_len: u32 | hi)?`.
     pub fn encode(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&(self.ranges.len() as u32).to_le_bytes());
-        for (l, h) in &self.ranges {
+        let ranges = self.as_slice();
+        out.extend_from_slice(&(ranges.len() as u32).to_le_bytes());
+        for (l, h) in ranges {
             out.extend_from_slice(&(l.len() as u32).to_le_bytes());
             out.extend_from_slice(l);
             match h {
@@ -220,6 +250,9 @@ impl KeyRanges {
 
     pub fn decode(r: &mut crate::tree::codec::Reader<'_>) -> Option<Self> {
         let n = r.u32()? as usize;
+        if n == 0 {
+            return Some(Self::new());
+        }
         let mut ranges = Vec::with_capacity(n.min(1024));
         for _ in 0..n {
             let l = r.bytes()?;
@@ -230,13 +263,12 @@ impl KeyRanges {
             };
             ranges.push((l, h));
         }
-        let out = Self { ranges };
-        for w in out.ranges.windows(2) {
+        for w in ranges.windows(2) {
             if !w[0].1.as_ref().is_some_and(|h| *h < w[1].0) {
                 return None;
             }
         }
-        Some(out)
+        Some(Self::from_vec(ranges))
     }
 }
 
@@ -334,5 +366,21 @@ mod tests {
         assert!(set.covers(b"b", b"c"));
         assert!(!set.covers(b"b", b"d"));
         assert!(set.covers(b"x", b"zzz"));
+    }
+
+    #[test]
+    fn cow_clone_shares_storage_and_isolates_mutations() {
+        let mut a = KeyRanges::new();
+        assert!(a.ranges.is_none());
+        a.insert(b("b"), Some(b("d")));
+        let b_copy = a.clone();
+        assert!(Arc::ptr_eq(a.ranges.as_ref().unwrap(), b_copy.ranges.as_ref().unwrap()));
+
+        // Mutating `a` detaches via `Arc::make_mut`, leaving `b_copy` unchanged.
+        a.insert(b("m"), Some(b("p")));
+        assert!(!Arc::ptr_eq(a.ranges.as_ref().unwrap(), b_copy.ranges.as_ref().unwrap()));
+        assert!(a.contains(b"n"));
+        assert!(!b_copy.contains(b"n"));
+        assert!(b_copy.contains(b"c"));
     }
 }

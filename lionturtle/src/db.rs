@@ -2656,6 +2656,9 @@ impl<'a> BlobReadAhead<'a> {
 /// An iterator over one snapshot's live entries, in either key order.
 pub struct DbIter(Walk);
 
+// `Forward` keeps `Merger`'s inline tournament arrays on the stack to avoid a
+// per-scan heap allocation.
+#[allow(clippy::large_enum_variant)]
 enum Walk {
     Forward(Forward),
     Reverse(Reverse),
@@ -2786,7 +2789,8 @@ struct MemSource {
     snapshot: u64,
     /// Versions at or below this are hidden by a range delete.
     hidden_below: u64,
-    buf: VecDeque<(Bytes, Value)>,
+    buf: Vec<(Bytes, Value)>,
+    pos: usize,
     start: Bound<Bytes>,
     /// The end of what the next refills read: the scan's end, or the
     /// current span's.
@@ -2802,29 +2806,45 @@ const MEM_CHUNK_MIN: usize = 8;
 const MEM_CHUNK_MAX: usize = 512;
 
 impl MemSource {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.pos >= self.buf.len()
+    }
+
+    #[inline]
+    fn front(&self) -> Option<&(Bytes, Value)> {
+        self.buf.get(self.pos)
+    }
+
+    #[inline]
+    fn pop_front(&mut self) {
+        self.pos += 1;
+    }
+
     /// Refills the buffer if it is empty and the memtable may hold more.
     fn fill(&mut self) {
-        if !self.buf.is_empty() || self.exhausted {
+        if !self.is_empty() || self.exhausted {
             return;
         }
-        let mut out = Vec::with_capacity(self.chunk);
+        self.buf.clear();
+        self.pos = 0;
         let start = match &self.start {
             Bound::Included(k) => Bound::Included(&k[..]),
             Bound::Excluded(k) => Bound::Excluded(&k[..]),
             Bound::Unbounded => Bound::Unbounded,
         };
         let (snapshot, hidden) = (self.snapshot, self.hidden_below);
-        self.mem.table.range(start, self.end.as_deref(), &|seq, _| seq <= snapshot && seq > hidden, self.chunk, &mut out);
-        self.exhausted = out.len() < self.chunk;
+        self.mem.table.range(start, self.end.as_deref(), &|seq, _| seq <= snapshot && seq > hidden, self.chunk, &mut self.buf);
+        self.exhausted = self.buf.len() < self.chunk;
         self.chunk = (self.chunk * 2).min(MEM_CHUNK_MAX);
-        if let Some((k, _)) = out.last() {
+        if let Some((k, _)) = self.buf.last() {
             self.start = Bound::Excluded(k.clone());
         }
-        self.buf.extend(out);
     }
 
+    #[inline]
     fn key(&self) -> Option<&[u8]> {
-        self.buf.front().map(|(k, _)| &k[..])
+        self.front().map(|(k, _)| &k[..])
     }
 }
 
@@ -2881,7 +2901,8 @@ impl Forward {
                 mem: m.clone(),
                 snapshot,
                 hidden_below: 0,
-                buf: VecDeque::new(),
+                buf: Vec::new(),
+                pos: 0,
                 start: Bound::Included(start_b.clone()),
                 end: end_b.clone(),
                 chunk: MEM_CHUNK_MIN,
@@ -2923,7 +2944,9 @@ impl Forward {
                 self.skip_tree = false;
                 self.tree.skip_to(io, self.span_end.as_deref())?;
             }
-            self.tree.settle(io)?;
+            if self.span_seq == 0 {
+                self.tree.settle(io)?;
+            }
             for m in &mut self.mems {
                 m.fill();
             }
@@ -2961,12 +2984,12 @@ impl Forward {
                 self.tree.advance(io)?;
                 return Ok(Some(out));
             }
-            if let Some((k, Value::Put(v))) = self.mems[w].buf.front() {
+            if let Some((k, Value::Put(v))) = self.mems[w].front() {
                 let out = f(EntryView::Mem(k, v));
-                consume_mem(&mut self.mems, &mut self.tree, io, w)?;
+                consume_mem(&mut self.mems, &mut self.tree, io, w, self.span_seq == 0)?;
                 return Ok(Some(out));
             }
-            consume_mem(&mut self.mems, &mut self.tree, io, w)?;
+            consume_mem(&mut self.mems, &mut self.tree, io, w, self.span_seq == 0)?;
         }
     }
 }
@@ -2982,7 +3005,7 @@ fn enter_span(overlay: &Overlay, mems: &mut [MemSource], end: Option<&Bytes>, at
         (Some(e), Some(u)) => Some(if e <= u { e.clone() } else { u.clone() }),
     };
     for m in mems {
-        debug_assert!(m.buf.is_empty());
+        debug_assert!(m.is_empty());
         m.start = Bound::Included(at.clone());
         m.end = fill_end.clone();
         m.hidden_below = seq;
@@ -2994,17 +3017,17 @@ fn enter_span(overlay: &Overlay, mems: &mut [MemSource], end: Option<&Bytes>, at
 
 /// Moves past memtable `w`'s front entry and the older entries for the same
 /// key that it shadows.
-fn consume_mem(mems: &mut [MemSource], tree: &mut TreeScan, io: &PageIo, w: usize) -> Result<()> {
+fn consume_mem(mems: &mut [MemSource], tree: &mut TreeScan, io: &PageIo, w: usize, check_tree: bool) -> Result<()> {
     for j in w + 1..mems.len() {
         let (l, r) = mems.split_at_mut(j);
         if r[0].key() == l[w].key() {
-            r[0].buf.pop_front();
+            r[0].pop_front();
         }
     }
-    if tree.peek().is_some_and(|(k, _)| Some(k) == mems[w].key()) {
+    if check_tree && tree.peek().is_some_and(|(k, _)| Some(k) == mems[w].key()) {
         tree.advance(io)?;
     }
-    mems[w].buf.pop_front();
+    mems[w].pop_front();
     Ok(())
 }
 
