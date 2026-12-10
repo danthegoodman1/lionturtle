@@ -832,7 +832,6 @@ struct Applier {
 struct Applied {
     mem: Arc<Mem>,
     root: Option<Subtree>,
-    created_files: bool,
     /// Pages written while the checkpoint applied. Any that a later batch
     /// superseded are garbage no committed tree references.
     written: Vec<PagePtr>,
@@ -845,9 +844,8 @@ struct Applied {
     wrote_blobs: bool,
 }
 
-/// An applied checkpoint's tree, whether it created an arena file, and the
-/// pages it wrote while applying.
-type Checkpointed = (Option<Subtree>, bool, Vec<PagePtr>);
+/// An applied checkpoint's tree and the pages it wrote while applying.
+type Checkpointed = (Option<Subtree>, Vec<PagePtr>);
 
 /// The blobs written while cutting a checkpoint's batches.
 type Built = Vec<BlobPtr>;
@@ -2217,7 +2215,7 @@ impl Inner {
         self.io.pacer.stop();
         let mut blobs = built?;
         let wrote_blobs = !blobs.is_empty();
-        let (root, created_files, written) = applied?;
+        let (root, written) = applied?;
         blobs.extend(mem.blobs.lock().iter().map(|&(_, blob)| blob));
         let mut recent = self.checkpoint_io.lock();
         if recent.len() == 3 {
@@ -2227,7 +2225,7 @@ impl Inner {
         drop(recent);
         applier.root = root.clone();
         applier.last_applied = mem.id;
-        self.pending.lock().push_back(Applied { mem, root, created_files, written, blobs, wrote_blobs });
+        self.pending.lock().push_back(Applied { mem, root, written, blobs, wrote_blobs });
         Ok(true)
     }
 
@@ -2265,18 +2263,17 @@ impl Inner {
             }
             let written = writer.finish();
             applied?;
-            let (mut created_files, written) = written?;
+            let written = written?;
             if let Some(r) = &root {
-                created_files |= tree::write_nodes(ctx, r)?;
+                tree::write_nodes(ctx, r)?;
             }
-            Ok((root, created_files, written))
+            Ok((root, written))
         })
     }
 
     /// Applies a checkpoint's batches and writes its pages on this thread,
     /// in an order that depends only on the batches.
     fn apply_then_write(&self, ctx: &Ctx, mut root: Option<Subtree>, batches: Receiver<Arc<DataPage>>) -> Result<Checkpointed> {
-        let mut created_files = false;
         let mut early = Vec::new();
         for batch in batches {
             let t = std::time::Instant::now();
@@ -2291,7 +2288,7 @@ impl Inner {
                 let pages = tree::unwritten_below_root(r);
                 if pages.iter().map(|p| p.meta.image_len()).sum::<u64>() > self.opts.cache_bytes / 2 {
                     let t = std::time::Instant::now();
-                    created_files |= tree::write_pages(ctx, &pages)?;
+                    tree::write_pages(ctx, &pages)?;
                     early.extend(pages.iter().filter_map(|p| p.ptr()));
                     self.timing.write_ns.fetch_add(since(t), Relaxed);
                 }
@@ -2299,10 +2296,10 @@ impl Inner {
         }
         let t = std::time::Instant::now();
         if let Some(r) = &root {
-            created_files |= tree::write_tree(ctx, r)?;
+            tree::write_tree(ctx, r)?;
         }
         self.timing.write_ns.fetch_add(since(t), Relaxed);
-        Ok((root, created_files, early))
+        Ok((root, early))
     }
 
     /// Makes the oldest applied checkpoint durable, commits it, and swaps it
@@ -2310,7 +2307,7 @@ impl Inner {
     fn commit_step(&self) -> Result<bool> {
         self.check_poisoned()?;
         let mut durable = self.durable.lock();
-        let Some(Applied { mem, root, created_files, written, blobs, wrote_blobs }) = self.pending.lock().pop_front() else {
+        let Some(Applied { mem, root, written, blobs, wrote_blobs }) = self.pending.lock().pop_front() else {
             return Ok(false);
         };
         let t = std::time::Instant::now();
@@ -2328,9 +2325,6 @@ impl Inner {
         self.io.store.sync_new()?;
         if wrote_blobs {
             self.io.blobs.sync_new()?;
-        }
-        if created_files {
-            self.storage.sync_dir()?;
         }
         self.timing.sync_ns.fetch_add(since(t), Relaxed);
         let t = std::time::Instant::now();

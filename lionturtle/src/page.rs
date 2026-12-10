@@ -246,15 +246,6 @@ impl PageMeta {
         self.map_off != 0
     }
 
-    /// Whether every block starts on a page boundary and spans whole pages,
-    /// as in a page built to be stored as its image.
-    pub fn blocks_fill_pages(&self) -> bool {
-        (0..self.n_blocks as usize).all(|i| {
-            let info = self.block(i);
-            (info.offset as usize).is_multiple_of(BLOCK_SIZE) && (info.len as usize).is_multiple_of(BLOCK_SIZE)
-        })
-    }
-
     /// Offset of stored block `i` within the stored page.
     pub fn stored_offset(&self, i: usize) -> u32 {
         u32_at(&self.raw, self.map_off as usize + i * 4)
@@ -549,6 +540,9 @@ impl Block {
 pub struct PageImage {
     pub bytes: Bytes,
     pub meta: PageMeta,
+    /// Whether blocks were padded to [`BLOCK_SIZE`] boundaries for direct
+    /// uncompressed storage, rather than laid out for per-block compression.
+    pub padded: bool,
 }
 
 impl PageImage {
@@ -562,7 +556,8 @@ impl PageImage {
         if meta.meta_off != meta_off {
             return Err(corruption("page metadata offset mismatch"));
         }
-        Ok(Self { bytes, meta })
+        let padded = !meta.is_stored_compressed();
+        Ok(Self { bytes, meta, padded })
     }
 
     pub fn block(&self, i: usize) -> Result<Block> {
@@ -762,7 +757,7 @@ impl PageBuilder {
             Bytes::from(self.buf)
         };
         let meta = PageMeta::decode(bytes.slice(meta_off..), self.id).expect("fresh page decodes");
-        PageImage { bytes, meta }
+        PageImage { bytes, meta, padded: self.pad }
     }
 }
 
@@ -1024,7 +1019,7 @@ mod tests {
     fn sealed(page: PageImage) -> PageImage {
         let mut bytes = page.bytes.to_vec();
         seal_blocks(&mut bytes, &page.meta);
-        PageImage { bytes: Bytes::from(bytes), meta: page.meta }
+        PageImage { bytes: Bytes::from(bytes), meta: page.meta, padded: page.padded }
     }
 
     /// Builds a page of `n` entries whose values repeat a pattern of
