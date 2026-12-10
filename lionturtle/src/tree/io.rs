@@ -808,6 +808,14 @@ impl PageIo {
     pub fn evict(&self, page: PageId) {
         self.cache.remove(&(page, IMAGE));
     }
+
+    /// Drops a garbage blob's cached value so dead blobs do not displace live
+    /// entries from the cache.
+    pub fn evict_blob(&self, id: PageId) {
+        if self.cached_blob > 0 {
+            self.cache.remove(&(id, BLOB));
+        }
+    }
 }
 
 #[cfg(test)]
