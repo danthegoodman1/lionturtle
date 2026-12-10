@@ -75,7 +75,7 @@ impl Turtle {
 impl Engine for Turtle {
     fn put(&self, key: &[u8], value: &[u8], sync: bool) {
         if sync {
-            self.db.write(&[lionturtle::WriteOp::put(key.to_vec(), value.to_vec())], true).unwrap();
+            self.db.write(&[(key, Some(value))], true).unwrap();
         } else {
             self.db.put(key, value).unwrap();
         }
