@@ -17,7 +17,9 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use lionturtle::storage::FsStorage;
-use lionturtle::{BackupInfo, BackupOptions, Compression, Db, DbIter, Error, MemTableKind, Options, Result, Snapshot, TreeConfig, WriteOp};
+use lionturtle::{
+    BackupInfo, BackupOptions, Compression, Db, DbIter, Error, MemTableKind, OpRef, Options, Result, Snapshot, TreeConfig, WriteOp,
+};
 
 /// The outcome of a call. A call that returns anything but LT_OK leaves a
 /// message for lt_last_error().
@@ -233,7 +235,8 @@ unsafe fn output<'a, T>(out: *mut *mut T) -> Result<&'a mut *mut T> {
 /// Frees `p`, which came from `Box::into_raw`, unless it is null.
 unsafe fn free<T>(p: *mut T) {
     if !p.is_null() {
-        drop(unsafe { Box::from_raw(p) });
+        // A panic across FFI is UB; catch it so the handle drops cleanly.
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(unsafe { Box::from_raw(p) })));
     }
 }
 
@@ -373,8 +376,7 @@ pub unsafe extern "C" fn lt_open(path: *const c_char, options: *const lt_options
 /// directory again.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lt_close(db: *mut lt_db) {
-    // A panic here would unwind into C. The store is gone either way.
-    let _ = catch_unwind(AssertUnwindSafe(|| unsafe { free(db) }));
+    unsafe { free(db) }
 }
 
 /// Writes `value` under `key`. With `sync`, returns once the write is
@@ -389,7 +391,7 @@ pub unsafe extern "C" fn lt_put(
     sync: bool,
 ) -> lt_status {
     call(|| unsafe {
-        let op = WriteOp::put(bytes(key, key_len)?.to_vec(), bytes(value, value_len)?.to_vec());
+        let op = OpRef::Put(bytes(key, key_len)?, bytes(value, value_len)?);
         handle(db)?.0.write(&[op], sync)
     })
 }
@@ -397,7 +399,7 @@ pub unsafe extern "C" fn lt_put(
 /// Deletes `key`. With `sync`, returns once the delete is durable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lt_delete(db: *mut lt_db, key: *const c_char, key_len: usize, sync: bool) -> lt_status {
-    call(|| unsafe { handle(db)?.0.write(&[WriteOp::delete(bytes(key, key_len)?.to_vec())], sync) })
+    call(|| unsafe { handle(db)?.0.write(&[OpRef::Delete(bytes(key, key_len)?)], sync) })
 }
 
 /// Deletes every key in [start, end). A null `end` leaves the range
@@ -413,13 +415,20 @@ pub unsafe extern "C" fn lt_delete_range(
     end_len: usize,
     sync: bool,
 ) -> lt_status {
-    call(|| unsafe { handle(db)?.0.write(&[range_op(start, start_len, end, end_len)?], sync) })
+    call(|| unsafe {
+        let op = OpRef::DeleteRange(bytes(start, start_len)?, bound(end, end_len)?);
+        handle(db)?.0.write(&[op], sync)
+    })
 }
 
 /// Deletes every key that starts with `prefix`; see lt_delete_range().
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lt_delete_prefix(db: *mut lt_db, prefix: *const c_char, prefix_len: usize, sync: bool) -> lt_status {
-    call(|| unsafe { handle(db)?.0.write(&[WriteOp::delete_prefix(bytes(prefix, prefix_len)?.to_vec())], sync) })
+    call(|| unsafe {
+        let prefix = bytes(prefix, prefix_len)?;
+        let end = lionturtle::types::prefix_end(prefix);
+        handle(db)?.0.write(&[OpRef::DeleteRange(prefix, end.as_deref())], sync)
+    })
 }
 
 /// A range delete of `[start, end)`, copying both bounds.
@@ -623,9 +632,15 @@ pub unsafe extern "C" fn lt_verify_backup_file(archive: *const c_char, info: *mu
 /// disk. Returns null when `db` is null; free it with lt_snapshot_free().
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lt_snapshot_new(db: *const lt_db) -> *mut lt_snapshot {
-    match unsafe { db.as_ref() } {
+    match catch_unwind(AssertUnwindSafe(|| match unsafe { db.as_ref() } {
         Some(db) => Box::into_raw(Box::new(lt_snapshot(db.0.snapshot()))),
         None => ptr::null_mut(),
+    })) {
+        Ok(snap) => snap,
+        Err(panic) => {
+            let _ = fail(lt_status::LT_PANIC, format!("lionturtle panicked: {}", panic_message(&*panic)));
+            ptr::null_mut()
+        }
     }
 }
 
