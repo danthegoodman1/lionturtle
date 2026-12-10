@@ -68,7 +68,7 @@ pub struct Options {
     pub merge_threads: usize,
     /// Spread each background checkpoint's I/O over most of the time the
     /// next memtable takes to fill, rather than run it at full speed, so
-    /// client reads queue behind less of it. See [`PACE_SHARE`].
+    /// client reads queue behind less of it. See `PACE_SHARE`.
     pub pace_checkpoints: bool,
     /// Write whole log segments of zeros ahead of the memtables that use
     /// them, so that a durable write overwrites allocated space instead of
@@ -80,7 +80,7 @@ pub struct Options {
     ///
     /// Opening a store with no segment to reuse writes the first one before
     /// it returns. After that a background thread writes one whenever none
-    /// is kept, spread over [`PREPARE_LOG_SECS`] or half the time the
+    /// is kept, spread over `PREPARE_LOG_SECS` or half the time the
     /// active memtable takes to fill, whichever is shorter, in a file the
     /// log is not writing. A memtable that fills before its segment is
     /// ready gets a new, empty one, which grows as it is written.
@@ -785,6 +785,26 @@ type Checkpointed = (Option<Subtree>, bool, Vec<PagePtr>);
 /// The blobs written while cutting a checkpoint's batches.
 type Built = Vec<BlobPtr>;
 
+/// Seconds spent in each checkpoint stage, plus writer stall and pacer wait
+/// times.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StageSecs {
+    pub build: f64,
+    pub apply: f64,
+    pub write: f64,
+    pub sync: f64,
+    pub commit: f64,
+    pub stall: f64,
+    pub pace: f64,
+}
+
+impl StageSecs {
+    /// Returns `[build, apply, write, sync, commit, stall, pace]`.
+    pub fn as_array(self) -> [f64; 7] {
+        [self.build, self.apply, self.write, self.sync, self.commit, self.stall, self.pace]
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct DbStats {
     pub checkpoints: u64,
@@ -814,10 +834,8 @@ pub struct DbStats {
     pub blob_bytes_written: u64,
     pub blob_reads: u64,
     pub arena_bytes: u64,
-    /// Seconds in each checkpoint stage: build, apply, write, sync, commit;
-    /// then seconds writers stalled, and seconds checkpoint I/O waited on
-    /// its pace.
-    pub stage_secs: [f64; 7],
+    /// Seconds in each checkpoint stage, plus writer stall and pacer waits.
+    pub stage_secs: StageSecs,
 }
 
 struct Inner {
@@ -1325,16 +1343,15 @@ impl Db {
             blob_bytes_written: c.blob_bytes_written.load(Relaxed),
             blob_reads: c.blob_reads.load(Relaxed),
             arena_bytes: inner.io.store.arena_bytes() + inner.io.blobs.arena_bytes(),
-            stage_secs: [
-                &inner.timing.build_ns,
-                &inner.timing.apply_ns,
-                &inner.timing.write_ns,
-                &inner.timing.sync_ns,
-                &inner.timing.commit_ns,
-                &inner.timing.stall_ns,
-                &inner.io.pacer.waited_ns,
-            ]
-            .map(|c| c.load(Relaxed) as f64 / 1e9),
+            stage_secs: StageSecs {
+                build: inner.timing.build_ns.load(Relaxed) as f64 / 1e9,
+                apply: inner.timing.apply_ns.load(Relaxed) as f64 / 1e9,
+                write: inner.timing.write_ns.load(Relaxed) as f64 / 1e9,
+                sync: inner.timing.sync_ns.load(Relaxed) as f64 / 1e9,
+                commit: inner.timing.commit_ns.load(Relaxed) as f64 / 1e9,
+                stall: inner.timing.stall_ns.load(Relaxed) as f64 / 1e9,
+                pace: inner.io.pacer.waited_ns.load(Relaxed) as f64 / 1e9,
+            },
         }
     }
 

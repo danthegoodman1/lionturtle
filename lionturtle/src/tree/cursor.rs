@@ -189,10 +189,6 @@ impl PageCursor {
         }
     }
 
-    pub fn page(&self) -> &Arc<DataPage> {
-        &self.page
-    }
-
     #[inline]
     pub fn peek(&self) -> Option<EntryRef<'_>> {
         let (k, kl, v, blob) = self.cur?;

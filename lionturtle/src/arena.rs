@@ -91,7 +91,7 @@ fn page_size() -> usize {
 /// Chunks that dropped arenas leave for new ones.
 ///
 /// The pool keeps every chunk it is given until [`trim`](Self::trim) finds
-/// that the chunk went unused for a whole [`TRIM_INTERVAL`]. While
+/// that the chunk went unused for a whole `TRIM_INTERVAL`. While
 /// memtables fill and drop faster than that, every chunk a new memtable
 /// takes is one an old memtable left, however many memtables are alive at
 /// once. A store that stops writing gives its idle chunks back to the
@@ -398,6 +398,7 @@ impl Arena {
     }
 
     /// Bytes of chunks the arena holds.
+    #[cfg(test)]
     pub fn reserved(&self) -> usize {
         let s = self.state.lock();
         s.chunks.len() * self.pool.chunk_len + s.oversized.iter().map(|c| c.len).sum::<usize>()

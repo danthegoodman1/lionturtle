@@ -90,7 +90,7 @@ impl Engine for Turtle {
     }
 
     fn stall_secs(&self) -> f64 {
-        self.db.stats().stage_secs[5]
+        self.db.stats().stage_secs.stall
     }
 
     fn get(&self, key: &[u8]) -> Option<usize> {
@@ -131,7 +131,7 @@ impl Engine for Turtle {
             s.blob_bytes as f64 / 1e6,
             s.blob_bytes_written as f64 / 1e6,
             s.blob_reads,
-            s.stage_secs.map(|x| (x * 100.0).round() / 100.0),
+            s.stage_secs.as_array().map(|x| (x * 100.0).round() / 100.0),
         )
     }
 }

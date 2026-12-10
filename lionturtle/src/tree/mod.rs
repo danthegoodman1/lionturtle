@@ -31,7 +31,9 @@ pub use delete::{delete_ranges, live_keys};
 
 use crate::blob::BlobPtr;
 use crate::error::{Result, corruption};
-use crate::page::{EntryRef, PageBuilder, PageId, PageImage};
+#[cfg(test)]
+use crate::page::{EntryRef, PageImage};
+use crate::page::{PageBuilder, PageId};
 use crate::pagestore::PagePtr;
 use crate::types::{Value, cmp_keys, key_prefix};
 use bytes::Bytes;
@@ -1235,6 +1237,7 @@ impl TreeScan {
     }
 
     /// The next live entry, its value read from its blob if it lives in one.
+    #[cfg(test)]
     pub fn next(&mut self, io: &PageIo) -> Result<Option<(Bytes, Bytes)>> {
         self.settle(io)?;
         let Some((key, found)) = self.peek_found()? else { return Ok(None) };
@@ -1740,23 +1743,6 @@ pub fn reachable(t: &Subtree, out: &mut std::collections::HashSet<PagePtr>, blob
     }
 }
 
-/// Every data page id referenced by the tree, with its block count.
-pub fn data_pages(t: &Subtree, out: &mut HashMap<PageId, u32>) {
-    match t {
-        Subtree::Leaf(p) => {
-            out.insert(p.id(), p.meta.n_blocks);
-        }
-        Subtree::Node(n) => {
-            for seg in n.levels.iter().flatten() {
-                out.insert(seg.page.id(), seg.page.meta.n_blocks);
-            }
-            for c in &n.children {
-                data_pages(c, out);
-            }
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct TreeStats {
     pub height: u32,
@@ -1876,6 +1862,7 @@ fn check_subtree(io: &PageIo, cfg: &TreeConfig, t: &Subtree, lo: &Bytes, hi: Opt
 }
 
 /// Builds a page from sorted `(key, value)` pairs; for tests and batching.
+#[cfg(test)]
 pub fn page_from_entries<'a>(id: PageId, entries: impl IntoIterator<Item = EntryRef<'a>>, filter_bits: u32) -> PageImage {
     let mut b = PageBuilder::new(id);
     for e in entries {
