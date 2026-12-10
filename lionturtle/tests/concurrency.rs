@@ -110,7 +110,11 @@ fn stress(storage: Arc<dyn lionturtle::storage::Storage>, opts: Options, secs: u
             reads
         }));
     }
+    let max_end = Instant::now() + Duration::from_secs(secs + 30);
     std::thread::sleep(Duration::from_secs(secs));
+    while db.stats().checkpoints <= 3 && Instant::now() < max_end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
     stop.store(true, Ordering::SeqCst);
     for h in handles {
         h.join().unwrap();
