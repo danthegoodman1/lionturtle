@@ -565,6 +565,7 @@ impl Log {
             }
             if self.syncing.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
                 // A leader that finished meanwhile may have covered `end`.
+                let mut err = None;
                 if self.synced.load(Ordering::Acquire) < end {
                     match self.write_and_sync() {
                         // Everything appended before the call is written by
@@ -572,12 +573,22 @@ impl Log {
                         Ok(target) if target >= end => {
                             self.synced.fetch_max(target, Ordering::Release);
                         }
-                        _ => self.failed.store(true, Ordering::Release),
+                        Ok(_) => {
+                            self.failed.store(true, Ordering::Release);
+                            err = Some(std::io::Error::other("an earlier log write failed").into());
+                        }
+                        Err(e) => {
+                            self.failed.store(true, Ordering::Release);
+                            err = Some(e);
+                        }
                     }
                 }
                 self.syncing.store(false, Ordering::Release);
                 // SAFETY: no callback panics or calls into parking_lot.
                 unsafe { parking_lot_core::unpark_all(key, parking_lot_core::DEFAULT_UNPARK_TOKEN) };
+                if let Some(e) = err {
+                    return Err(e);
+                }
                 continue;
             }
             // Sleep until the running fsync ends. The check runs under the
@@ -617,13 +628,11 @@ impl Log {
         // `completed` counts every write so far.
         let completed = self.completed.load(Ordering::Acquire);
         if !flush.buf.is_empty() && self.synced.load(Ordering::Acquire) == completed {
-            let end = flush.offset + flush.buf.len() as u64;
-            flush.write_durable()?;
-            return Ok(end);
+            return flush.write_durable();
         }
-        flush.write()?;
-        drop(self.io.lock());
-        let target = self.completed.load(Ordering::Acquire);
+        // `write_as` captures `completed` while still holding `io`, so
+        // `target` never advances past records appended after `pre_sync` ran.
+        let target = flush.write_as(false)?;
         self.file.sync_data()?;
         Ok(target)
     }
@@ -647,23 +656,29 @@ pub struct Flush {
 
 impl Flush {
     pub fn write(self) -> Result<()> {
-        self.write_as(false)
+        self.write_as(false).map(|_| ())
     }
 
     /// Writes the records durably; see [`File::write_all_at_durable`].
-    fn write_durable(self) -> Result<()> {
+    fn write_durable(self) -> Result<u64> {
         self.write_as(true)
     }
 
-    fn write_as(self, durable: bool) -> Result<()> {
+    fn write_as(self, durable: bool) -> Result<u64> {
         let Flush { mut buf, offset, log, mut io } = self;
+        if io.failed {
+            return Err(std::io::Error::other("an earlier log write failed").into());
+        }
         if !buf.is_empty() {
             // A failed write leaves `base` short of later offsets, and
             // `Staging::write` returns that failure.
-            debug_assert!(io.failed || io.base + io.tail.len() as u64 == offset);
+            debug_assert!(io.base + io.tail.len() as u64 == offset);
             io.write(&*log.file, &buf, durable)?;
             log.complete(offset, buf.len());
         }
+        // Capture `completed` before dropping `io` so later flushes cannot
+        // extend the synced range past what this flush's `pre_sync` covered.
+        let completed = log.completed.load(Ordering::Acquire);
         // Appends take `pending` before `io`, so `io` goes first.
         drop(io);
         if buf.capacity() > 0 {
@@ -673,7 +688,7 @@ impl Flush {
                 p.spare = buf;
             }
         }
-        Ok(())
+        Ok(completed)
     }
 }
 
@@ -1135,5 +1150,90 @@ mod tests {
         }
         assert!(recycler.prepare(&disk, PREPARE_STEP, |_| true));
         assert_eq!(disk.list().unwrap().len(), MAX_RECYCLED);
+    }
+
+    /// A sync must not mark records durable when they were appended and
+    /// flushed after `pre_sync` ran, otherwise their blobs are never synced
+    /// before a later `sync_to` returns.
+    #[test]
+    fn write_and_sync_does_not_cover_post_presync_flush() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::mpsc;
+
+        let disk = SimStorage::new(9, FaultConfig::default());
+        let pre_sync_calls = Arc::new(AtomicUsize::new(0));
+        let (tx_in_presync, rx_in_presync) = mpsc::channel();
+        let (tx_queued_flush, rx_queued_flush) = mpsc::channel();
+        let rx_queued_flush = Arc::new(Mutex::new(rx_queued_flush));
+
+        let pre_sync: PreSync = {
+            let calls = pre_sync_calls.clone();
+            let tx = tx_in_presync.clone();
+            let rx = rx_queued_flush.clone();
+            Arc::new(move || {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    tx.send(()).unwrap();
+                    rx.lock().recv().unwrap();
+                }
+                Ok(())
+            })
+        };
+
+        let mut w = WalWriter::create_after(&disk, 1, None, Buffers::default(), Some(pre_sync)).unwrap();
+        // Flush record 1 non-durably so `synced < completed` forces
+        // `write_and_sync` onto the plain-write + `sync_data` path.
+        w.append(1, &[WriteOp::put("k1", "v1")]);
+        w.flush().unwrap();
+
+        w.append(2, &[WriteOp::put("k2", "v2")]);
+        let end2 = w.len();
+        let log = w.log();
+
+        let flusher = {
+            let log = log.clone();
+            std::thread::spawn(move || {
+                rx_in_presync.recv().unwrap();
+                let end3 = {
+                    let mut p = log.pending.lock();
+                    encode(&mut p.buf, 3, &[WriteOp::put("k3", "v3")]);
+                    p.offset + p.buf.len() as u64
+                };
+                // Enter `start_flush`, holding `pending` and blocking on `io`
+                // until `sync_to` finishes writing record 2.
+                let flush_log = log.clone();
+                let handle = std::thread::spawn(move || flush_log.flush().unwrap());
+                while !log.pending.is_locked() {
+                    std::thread::yield_now();
+                }
+                tx_queued_flush.send(()).unwrap();
+                handle.join().unwrap();
+                end3
+            })
+        };
+
+        log.sync_to(end2).unwrap();
+        let end3 = flusher.join().unwrap();
+        assert_eq!(log.synced.load(Ordering::Acquire), end2, "synced must stop at pre_sync boundary");
+        assert_eq!(pre_sync_calls.load(Ordering::SeqCst), 1);
+
+        // Syncing record 3 must run `pre_sync` again for record 3's blobs.
+        log.sync_to(end3).unwrap();
+        assert_eq!(log.synced.load(Ordering::Acquire), end3);
+        assert_eq!(pre_sync_calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// The syncing leader returns its underlying error instead of wrapping it
+    /// as a generic "earlier log write or fsync failed".
+    #[test]
+    fn sync_to_returns_leader_error() {
+        let disk = SimStorage::new(10, FaultConfig::default());
+        let pre_sync: PreSync = Arc::new(|| Err(std::io::Error::new(std::io::ErrorKind::StorageFull, "disk full").into()));
+        let mut w = WalWriter::create_after(&disk, 1, None, Buffers::default(), Some(pre_sync)).unwrap();
+        w.append(1, &[WriteOp::put("k", "v")]);
+        let err = w.sync().unwrap_err();
+        match err {
+            crate::Error::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::StorageFull),
+            other => panic!("expected StorageFull Io error, got {other:?}"),
+        }
     }
 }

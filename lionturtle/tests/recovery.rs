@@ -118,3 +118,62 @@ fn shared_fsyncs_keep_acknowledged_writes() {
         }
     }
 }
+
+/// Concurrent synchronous and buffered writers storing blob values share
+/// fsyncs while memtables rotate and checkpoints commit, until power loss.
+/// Every acknowledged blob write must survive with its exact value intact.
+#[test]
+fn shared_fsyncs_keep_acknowledged_blobs() {
+    for seed in 0..30 {
+        let disk = SimStorage::new(seed + 100, FaultConfig { crash_keep_sector: 0.5, ..Default::default() });
+        let opts = Options {
+            tree: TreeConfig { leaf_size: 4 << 10, max_pivots: 8, min_pivots: 2, max_levels: 3, ..TreeConfig::default() },
+            checkpoint_distance: 2,
+            cache_bytes: 64 << 10,
+            wal_buffer_bytes: 512,
+            blob_threshold: 64,
+            max_frozen: 2,
+            background: true,
+            merge_threads: 2,
+            preallocate_log: seed % 2 == 1,
+            compression: if seed % 3 == 0 { lionturtle::Compression::Lz4 } else { lionturtle::Compression::None },
+            ..Options::default()
+        };
+        let db = Arc::new(Db::open(Arc::new(disk.clone()), opts.clone()).unwrap());
+        disk.arm_crash(2_000 + seed * 300);
+        let acked = Arc::new(Mutex::new(Vec::new()));
+        let writers: Vec<_> = (0..8u64)
+            .map(|t| {
+                let (db, acked) = (db.clone(), acked.clone());
+                std::thread::spawn(move || {
+                    let sync = t % 4 != 0;
+                    for i in 0u64.. {
+                        let key = format!("b{t}-{i:06}").into_bytes();
+                        let val = vec![((t * 31 + i) & 0xff) as u8; 256];
+                        match db.write(&[WriteOp::put(key.clone(), val.clone())], sync) {
+                            Ok(()) if sync => acked.lock().push((key, val)),
+                            Ok(()) => {}
+                            Err(_) => break,
+                        }
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        drop(db);
+        disk.crash();
+        let db = Db::open(Arc::new(disk.clone()), opts).unwrap();
+        let acked = acked.lock();
+        assert!(acked.len() > 20, "seed {seed}: only {} synchronous blob writes before the crash", acked.len());
+        for (key, val) in acked.iter() {
+            assert_eq!(
+                db.get(key).unwrap().as_deref(),
+                Some(val.as_slice()),
+                "seed {seed}: acknowledged blob write {} lost or corrupted",
+                String::from_utf8_lossy(key)
+            );
+        }
+    }
+}
