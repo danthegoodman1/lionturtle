@@ -568,10 +568,11 @@ pub unsafe extern "C" fn lt_backup_to_dir(
 }
 
 /// Backs the store up into an archive: the file `path`, which this creates
-/// or replaces, holds the backup end to end, for lt_restore_from_file(). It
-/// holds what a copy by lt_backup_to_dir() would, and is written past the
-/// page cache where the file system allows. `options` and `info` are as
-/// there. If the call fails, it removes the file.
+/// or replaces atomically, holds the backup end to end, for
+/// lt_restore_from_file(). It holds what a copy by lt_backup_to_dir() would,
+/// and is written past the page cache where the file system allows. `options`
+/// and `info` are as there. If the call fails, any existing file at `path` is
+/// left untouched.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lt_backup_to_file(
     db: *const lt_db,
@@ -584,11 +585,8 @@ pub unsafe extern "C" fn lt_backup_to_file(
         let name = path.file_name().and_then(OsStr::to_str).ok_or_else(|| invalid("the archive's path must end in a UTF-8 file name"))?;
         let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
         let backup = handle(db)?.0.backup(backup_options(options))?;
-        let written = backup.archive_to(&FsStorage::new(dir)?, name);
-        if written.is_err() {
-            let _ = std::fs::remove_file(path);
-        }
-        report(info, written?);
+        let written = backup.archive_to(&FsStorage::new(dir)?, name)?;
+        report(info, written);
         Ok(())
     })
 }

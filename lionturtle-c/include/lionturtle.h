@@ -354,10 +354,11 @@ enum lt_status lt_backup_to_dir(const struct lt_db *db,
 
 /**
  * Backs the store up into an archive: the file `path`, which this creates
- * or replaces, holds the backup end to end, for lt_restore_from_file(). It
- * holds what a copy by lt_backup_to_dir() would, and is written past the
- * page cache where the file system allows. `options` and `info` are as
- * there. If the call fails, it removes the file.
+ * or replaces atomically, holds the backup end to end, for
+ * lt_restore_from_file(). It holds what a copy by lt_backup_to_dir() would,
+ * and is written past the page cache where the file system allows. `options`
+ * and `info` are as there. If the call fails, any existing file at `path` is
+ * left untouched.
  */
 enum lt_status lt_backup_to_file(const struct lt_db *db,
                                  const char *path,
