@@ -282,10 +282,12 @@ impl Body {
     /// pointer at an op's position, the op is a put whose value is in that
     /// blob, and the record carries the pointer; `blobs` may be empty.
     pub fn encode<O: Op>(&mut self, ops: &[O], blobs: &[Option<BlobPtr>]) {
+        debug_assert!(u32::try_from(ops.len()).is_ok(), "batch op count exceeds u32");
         let buf = &mut self.bytes;
         buf.clear();
         buf.extend_from_slice(&(ops.len() as u32).to_le_bytes());
         encode_ops(buf, ops, blobs);
+        debug_assert!(u32::try_from(buf.len() + 8).is_ok(), "WAL record length exceeds u32");
         let len = (buf.len() + 8) as u32;
         self.crc = crc32c::crc32c_append(crc32c::crc32c(&len.to_le_bytes()), buf);
     }
