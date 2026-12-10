@@ -1344,6 +1344,7 @@ impl Db {
 impl Drop for Db {
     fn drop(&mut self) {
         self.inner.shutdown.store(true, SeqCst);
+        self.inner.io.pacer.shutdown();
         {
             let _g = self.inner.signal_lock.lock();
             self.inner.signal.notify_all();
@@ -2887,5 +2888,38 @@ mod tests {
         assert_eq!(snap.seq(), 1);
         assert_eq!(snap.get(b"k1").unwrap().as_deref(), Some(&b"v1"[..]));
         assert_eq!(snap.get(b"k2").unwrap(), None);
+    }
+
+    /// Dropping a `Db` while a slow-paced background checkpoint is waiting in
+    /// the pacer must stop pacing and finish promptly.
+    #[test]
+    fn drop_stops_paced_checkpoint() {
+        let disk = Arc::new(SimStorage::new(12, FaultConfig::default()));
+        let opts = Options {
+            tree: TreeConfig { leaf_size: 4 << 10, max_pivots: 8, min_pivots: 2, max_levels: 3, ..TreeConfig::default() },
+            checkpoint_distance: 4,
+            cache_bytes: 64 << 10,
+            background: true,
+            merge_threads: 1,
+            pace_checkpoints: true,
+            ..Options::default()
+        };
+        let db = Db::open(disk, opts).unwrap();
+        // Start a very long pace schedule directly and trigger a background
+        // checkpoint so `lionturtle-apply` hits `pacer.take()`.
+        db.inner.io.pacer.start(crate::tree::io::Pace {
+            expected: 32 << 10,
+            target: std::time::Duration::from_secs(60),
+            progress: Box::new(|| 0.0),
+            fill: 0.75,
+        });
+        for i in 0..200u32 {
+            db.put(format!("k{i:05}").as_bytes(), &[b'v'; 64]).unwrap();
+        }
+        db.freeze().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let t = std::time::Instant::now();
+        drop(db);
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "Db::drop blocked for {:?}", t.elapsed());
     }
 }

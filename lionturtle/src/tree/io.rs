@@ -10,7 +10,7 @@ use crate::page::{self, BLOCK_SIZE, Block, Compression, PageBuilder, PageId, Pag
 use crate::pagestore::{PagePtr, PageStore};
 use crate::storage::DIRECT_ALIGN;
 use bytes::Bytes;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use quick_cache::sync::Cache;
 use std::cell::Cell;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -241,9 +241,19 @@ pub struct Pace {
 /// allowing a burst later.
 #[derive(Default)]
 pub struct Pacer {
-    state: Mutex<Option<Schedule>>,
+    state: Mutex<PacerState>,
+    wake: Condvar,
     /// Nanoseconds checkpoint I/O has waited on the schedule.
     pub waited_ns: AtomicU64,
+}
+
+#[derive(Default)]
+struct PacerState {
+    schedule: Option<Schedule>,
+    /// Incremented whenever the schedule is replaced, stopped, or tightened,
+    /// so threads waiting in `take` wake immediately.
+    epoch: u64,
+    closed: bool,
 }
 
 struct Schedule {
@@ -284,22 +294,48 @@ impl Schedule {
 impl Pacer {
     pub fn start(&self, pace: Pace) {
         let now = Instant::now();
-        *self.state.lock() = Some(Schedule { pace, started: now, done: 0, next: now });
+        let mut g = self.state.lock();
+        if g.closed {
+            return;
+        }
+        g.schedule = Some(Schedule { pace, started: now, done: 0, next: now });
+        g.epoch += 1;
+        self.wake.notify_all();
     }
 
     /// Lets the running checkpoint's I/O proceed at full speed.
     pub fn stop(&self) {
-        *self.state.lock() = None;
+        let mut g = self.state.lock();
+        g.schedule = None;
+        g.epoch += 1;
+        self.wake.notify_all();
+    }
+
+    /// Stops any active schedule and prevents future schedules from starting,
+    /// so closing a store never blocks on paced background I/O.
+    pub fn shutdown(&self) {
+        let mut g = self.state.lock();
+        g.closed = true;
+        g.schedule = None;
+        g.epoch += 1;
+        self.wake.notify_all();
     }
 
     /// Brings the running checkpoint's deadline in to `within` from now, if
     /// it had longer: for a caller that waits on the checkpoint, and would
     /// rather it end soon than run at full speed.
     pub fn finish_within(&self, within: Duration) {
-        if let Some(s) = self.state.lock().as_mut() {
-            let deadline = s.started.elapsed() + within;
+        let now = Instant::now();
+        let mut g = self.state.lock();
+        if let Some(s) = g.schedule.as_mut() {
+            let deadline = now.duration_since(s.started) + within;
             if s.pace.target > deadline {
                 s.pace.target = deadline;
+                if s.next > now {
+                    s.next = now;
+                }
+                g.epoch += 1;
+                self.wake.notify_all();
             }
         }
     }
@@ -310,25 +346,28 @@ impl Pacer {
     /// throttled to 200 MB/s, switching a late checkpoint to whole-page writes
     /// and read-ahead held reads up to 190 ms, against 33 ms.
     pub fn pacing(&self) -> bool {
-        self.state.lock().is_some()
+        self.state.lock().schedule.is_some()
     }
 
     /// Accounts for `bytes` of checkpoint I/O about to start, first waiting
     /// for its turn on the schedule.
     pub fn take(&self, bytes: u64) {
-        let start = match self.state.lock().as_mut() {
-            Some(s) => s.claim(bytes, Instant::now()),
-            None => return,
-        };
-        // Re-check at least every 10 ms, since a stop lifts the pace.
-        while start > Instant::now() {
-            let wait = (start - Instant::now()).min(Duration::from_millis(10));
-            std::thread::sleep(wait);
-            self.waited_ns.fetch_add(wait.as_nanos() as u64, Relaxed);
-            if self.state.lock().is_none() {
+        let mut g = self.state.lock();
+        let now = Instant::now();
+        let Some(s) = g.schedule.as_mut() else { return };
+        let start = s.claim(bytes, now);
+        let epoch = g.epoch;
+        if start <= now {
+            return;
+        }
+        let waited_from = now;
+        while Instant::now() < start && g.schedule.is_some() && g.epoch == epoch {
+            if self.wake.wait_until(&mut g, start).timed_out() {
                 break;
             }
         }
+        let waited = Instant::now().saturating_duration_since(waited_from);
+        self.waited_ns.fetch_add(waited.as_nanos() as u64, Relaxed);
     }
 }
 
@@ -865,6 +904,46 @@ mod tests {
             pacer.take(500);
         });
         assert!(t.elapsed() < Duration::from_secs(10), "waited {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn finish_within_wakes_waiting_take_and_clamps_next() {
+        let pacer = Pacer::default();
+        pacer.start(pace(1000, 60_000, 0.0));
+        pacer.take(500);
+        let t = Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(50 * MS);
+                pacer.finish_within(50 * MS);
+            });
+            // Originally scheduled 30 s out; tightening must wake it promptly.
+            pacer.take(500);
+        });
+        assert!(t.elapsed() < Duration::from_secs(2), "waited {:?}", t.elapsed());
+        // Follow-up I/O also runs under the tightened deadline instead of the
+        // old 30 s schedule.
+        let t2 = Instant::now();
+        pacer.take(100);
+        assert!(t2.elapsed() < Duration::from_secs(1), "follow-up waited {:?}", t2.elapsed());
+    }
+
+    #[test]
+    fn shutdown_wakes_waiter_and_blocks_future_starts() {
+        let pacer = Pacer::default();
+        pacer.start(pace(1000, 60_000, 0.0));
+        pacer.take(500);
+        let t = Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(50 * MS);
+                pacer.shutdown();
+            });
+            pacer.take(500);
+        });
+        assert!(t.elapsed() < Duration::from_secs(2), "waited {:?}", t.elapsed());
+        pacer.start(pace(1000, 60_000, 0.0));
+        assert!(!pacer.pacing());
     }
 
     #[test]
