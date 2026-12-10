@@ -45,7 +45,7 @@ pub mod internal {
         pub use crate::page::{EntryRef, PageBuilder};
     }
     pub mod tree {
-        pub use crate::tree::{Ctx, TreeConfig, apply_batch, profile, stats, write_tree};
+        pub use crate::tree::{Ctx, TreeConfig, apply_batch, stats, write_tree};
         pub mod io {
             pub use crate::tree::io::{DataPage, PageIo};
         }

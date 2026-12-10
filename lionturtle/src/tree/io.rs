@@ -21,6 +21,9 @@ use std::time::{Duration, Instant};
 
 pub struct DataPage {
     pub meta: PageMeta,
+    /// Whether the in-memory image was built with blocks padded to
+    /// [`BLOCK_SIZE`] boundaries for direct uncompressed storage.
+    padded: bool,
     ptr: OnceLock<PagePtr>,
     /// Where each block starts in the stored page, for a page this process
     /// wrote compressed. A page read back from disk finds them in `meta`.
@@ -46,6 +49,7 @@ impl DataPage {
         meta.detach();
         Self {
             meta,
+            padded: image.padded,
             ptr: OnceLock::new(),
             stored_map: OnceLock::new(),
             pinned: Mutex::new(Some(image.bytes)),
@@ -56,7 +60,8 @@ impl DataPage {
     pub fn written(meta: PageMeta, ptr: PagePtr) -> Self {
         let lock = OnceLock::new();
         let _ = lock.set(ptr);
-        Self { meta, ptr: lock, stored_map: OnceLock::new(), pinned: Mutex::new(None), image_cached: AtomicBool::new(false) }
+        let padded = !meta.is_stored_compressed();
+        Self { meta, padded, ptr: lock, stored_map: OnceLock::new(), pinned: Mutex::new(None), image_cached: AtomicBool::new(false) }
     }
 
     pub fn id(&self) -> PageId {
@@ -685,8 +690,8 @@ impl PageIo {
     }
 
     /// Writes an unwritten page to a fresh slot, then moves its image from the
-    /// page into the cache. Returns true if an arena file was created.
-    pub fn write(&self, page: &DataPage) -> Result<bool> {
+    /// page into the cache.
+    pub fn write(&self, page: &DataPage) -> Result<()> {
         let image = page.pinned().expect("unwritten page is pinned");
         let pace = |n| self.pacer.take(n);
         // The stored page is built in an aligned buffer, checksummed as it
@@ -695,16 +700,16 @@ impl PageIo {
         // compresses, the latter's blocks are sampled, so the store notices
         // when they begin to compress well.
         let compress = self.compression == Compression::Lz4;
-        let (ptr, created) = if compress && !page.meta.blocks_fill_pages() {
+        let ptr = if compress && !page.padded {
             self.with_write_buf(page::compressed_bound(&page.meta), |out| {
                 let stored = page::compress_image(&image, &page.meta, out);
                 self.learn_ratio(stored.fit_ratio);
                 let padded = stored.len.next_multiple_of(DIRECT_ALIGN);
                 out[stored.len..padded].fill(0);
                 let ptr = self.store.allocate(page.id(), stored.len as u64, stored.meta_off)?;
-                let created = self.store.write_aligned(&ptr, &out[..padded], self.write_piece(), &pace)?;
+                self.store.write_aligned(&ptr, &out[..padded], self.write_piece(), &pace)?;
                 page.stored_map.set(stored.map).expect("page written once");
-                Ok::<_, crate::Error>((ptr, created))
+                Ok::<_, crate::Error>(ptr)
             })?
         } else {
             let len = image.len().next_multiple_of(DIRECT_ALIGN);
@@ -718,7 +723,8 @@ impl PageIo {
                 page::seal_blocks(&mut out[..image.len()], &page.meta);
                 out[image.len()..].fill(0);
                 let ptr = self.store.allocate(page.id(), image.len() as u64, page.meta.meta_off)?;
-                Ok::<_, crate::Error>((ptr, self.store.write_aligned(&ptr, out, self.write_piece(), &pace)?))
+                self.store.write_aligned(&ptr, out, self.write_piece(), &pace)?;
+                Ok::<_, crate::Error>(ptr)
             })?
         };
         self.counters.pages_written.fetch_add(1, Relaxed);
@@ -728,7 +734,7 @@ impl PageIo {
         self.cache.insert((page.id(), IMAGE), Cached::Image(image));
         page.ptr.set(ptr).expect("page written once");
         *page.pinned.lock() = None;
-        Ok(created)
+        Ok(())
     }
 
     /// Writes `value` as blob `id` to a fresh slot and returns its pointer.
@@ -1034,7 +1040,7 @@ mod tests {
                 b.push(EntryRef::new(&(next_id << 32 | i).to_be_bytes(), Some(&value)));
             }
             let page = DataPage::unwritten(b.finish(10));
-            let laid_out = !page.meta.blocks_fill_pages();
+            let laid_out = !page.padded;
             io.write(&page).unwrap();
             (laid_out, page.stored_compressed())
         };
@@ -1050,5 +1056,38 @@ mod tests {
         // Once they stop, the store returns to storing images.
         let back = (0..6).position(|_| write(false) == (false, false));
         assert!(back.is_some_and(|n| n <= 4), "still compressing after {back:?} pages");
+    }
+
+    #[test]
+    fn unpadded_exact_page_multiple_blocks_still_compress() {
+        use crate::page::EntryRef;
+        use crate::sim::{FaultConfig, SimStorage};
+        let io = PageIo::open(std::sync::Arc::new(SimStorage::new(2, FaultConfig::default())), 1 << 20, 4 << 20, Compression::Lz4).unwrap();
+        // Each block holds 12B header + 6B entry header + 10B key + 4064B value + 4B offset = 4096B (exact BLOCK_SIZE).
+        let mut b = PageBuilder::with_capacity(1, 3 * BLOCK_SIZE).for_compression(BLOCK_SIZE);
+        let v = vec![b'a'; BLOCK_SIZE - 22 - 10];
+        b.push(EntryRef::new(b"k000000000", Some(&v)));
+        b.push(EntryRef::new(b"k000000001", Some(&v)));
+        let page = DataPage::unwritten(b.finish(10));
+        assert_eq!(page.meta.n_blocks, 2);
+        for i in 0..2 {
+            let info = page.meta.block(i);
+            assert_eq!(info.offset as usize % BLOCK_SIZE, 0);
+            assert_eq!(info.len as usize, BLOCK_SIZE);
+        }
+        assert!(!page.padded);
+        io.write(&page).unwrap();
+        assert!(page.stored_compressed(), "unpadded page with exact BLOCK_SIZE blocks must still compress");
+        // Drop the cached image and read back from disk to verify decoding.
+        io.evict(page.id());
+        let ptr = page.ptr().unwrap();
+        let reloaded = DataPage::written(io.load_meta(&ptr).unwrap(), ptr);
+        assert!(reloaded.stored_compressed());
+        let b0 = io.block(&reloaded, 0).unwrap();
+        assert_eq!(b0.entry(0).key, b"k000000000");
+        assert_eq!(b0.entry(0).value, Some(&v[..]));
+        let b1 = io.block(&reloaded, 1).unwrap();
+        assert_eq!(b1.entry(0).key, b"k000000001");
+        assert_eq!(b1.entry(0).value, Some(&v[..]));
     }
 }
