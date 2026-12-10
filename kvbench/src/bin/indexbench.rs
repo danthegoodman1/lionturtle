@@ -6,7 +6,7 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use lionturtle::memtable::{MemTableKind, new_memtable};
+use lionturtle::internal::memtable::{MemTableKind, new_memtable};
 use parking_lot::RwLock;
 use std::collections::BTreeMap;
 use std::ops::{Bound, ControlFlow};
@@ -115,7 +115,7 @@ fn main() {
     println!("\n# lionturtle memtables: 8-byte keys, 120-byte values; Mops/s");
     println!("memtable,threads,insert,get,scan100");
     let value = [7u8; 120];
-    let pool = lionturtle::arena::ChunkPool::new(128 << 20);
+    let pool = lionturtle::internal::arena::ChunkPool::new(128 << 20);
     for &t in &threads {
         for (name, kind) in [("bbtree", MemTableKind::BBTree), ("skiplist", MemTableKind::SkipList), ("btree", MemTableKind::BTree)] {
             let table = new_memtable(kind, &pool);

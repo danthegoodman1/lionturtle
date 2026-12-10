@@ -113,7 +113,7 @@ fn main() {
         faults as f64 / ns.len() as f64,
         late_faults as f64 / late.len() as f64,
         stats.checkpoints,
-        stats.stage_secs[5],
+        stats.stage_secs.stall,
     );
     let mut slowest = commits.clone();
     slowest.sort_unstable_by_key(|c| std::cmp::Reverse(c.0));

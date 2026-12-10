@@ -7,8 +7,8 @@
 //!
 //! Usage: memtable_churn <bbtree|skiplist|btree> [entries] [rounds] [batch]
 
-use lionturtle::arena::ChunkPool;
-use lionturtle::memtable::{MemTableKind, new_memtable};
+use lionturtle::internal::arena::ChunkPool;
+use lionturtle::internal::memtable::{MemTableKind, new_memtable};
 use std::time::Instant;
 
 #[global_allocator]

@@ -37,6 +37,7 @@ pub struct RangeDelete {
 }
 
 impl RangeDelete {
+    #[cfg(test)]
     pub fn covers(&self, key: &[u8]) -> bool {
         &self.start[..] <= key && below(key, self.end.as_deref())
     }
@@ -313,10 +314,6 @@ pub struct FrozenDeletes {
 impl FrozenDeletes {
     pub fn new(dels: Vec<RangeDelete>) -> Self {
         Self { run: Run::build(dels) }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.run.frags.is_empty()
     }
 
     /// The union of the deletes' ranges.

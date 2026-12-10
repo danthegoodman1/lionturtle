@@ -60,7 +60,6 @@ use crate::error::{Result, corruption};
 use crate::types::cmp_keys;
 use bytes::Bytes;
 use std::cmp::Ordering;
-use std::ops::Bound;
 
 pub const BLOCK_SIZE: usize = 4096;
 const BLOCK_HEADER: usize = 12;
@@ -102,7 +101,7 @@ pub fn entry_size(key_len: usize, value_len: usize) -> u64 {
 }
 
 /// A borrowed entry: `value` is `None` for a tombstone, and an encoded
-/// [`BlobPtr`] when `blob` is set.
+/// `BlobPtr` when `blob` is set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EntryRef<'a> {
     pub key: &'a [u8],
@@ -979,24 +978,6 @@ pub fn sample_ratio(image: &[u8], meta: &PageMeta, scratch: &mut [u8]) -> Option
         ratios.push(c.map_or(1.0, |c| c as f32 / raw.len() as f32));
     }
     fit_ratio(&mut ratios)
-}
-
-/// Compares a key against an optional exclusive upper bound.
-pub fn below(key: &[u8], hi: Option<&[u8]>) -> bool {
-    hi.is_none_or(|hi| key < hi)
-}
-
-/// Whether `key` lies in `[lo, hi)`.
-pub fn in_range(key: &[u8], lo: &[u8], hi: Option<&[u8]>) -> bool {
-    key >= lo && below(key, hi)
-}
-
-pub fn bound_ref(b: &Bound<Bytes>) -> Bound<&[u8]> {
-    match b {
-        Bound::Included(k) => Bound::Included(&k[..]),
-        Bound::Excluded(k) => Bound::Excluded(&k[..]),
-        Bound::Unbounded => Bound::Unbounded,
-    }
 }
 
 #[cfg(test)]

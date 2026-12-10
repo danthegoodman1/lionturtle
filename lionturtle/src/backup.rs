@@ -3,8 +3,7 @@
 //! [`crate::Db::backup`] brings every write made so far into the durable
 //! tree and returns a [`Backup`] of that checkpoint: its superblock, and
 //! each node page, data page and blob its tree references. The backup holds
-//! each of those slots until it has copied it (see
-//! [`crate::pagestore::PageStore::pin`]), while writes and checkpoints go
+//! each of those slots until it has copied it (via `PageStore::pin`), while writes and checkpoints go
 //! on. It reads each image past the page cache, verifies its checksums
 //! without decompressing it, and yields the checkpoint one of two ways:
 //!
