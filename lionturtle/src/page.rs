@@ -60,7 +60,6 @@ use crate::error::{Result, corruption};
 use crate::types::cmp_keys;
 use bytes::Bytes;
 use std::cmp::Ordering;
-use std::ops::Bound;
 
 pub const BLOCK_SIZE: usize = 4096;
 const BLOCK_HEADER: usize = 12;
@@ -102,7 +101,7 @@ pub fn entry_size(key_len: usize, value_len: usize) -> u64 {
 }
 
 /// A borrowed entry: `value` is `None` for a tombstone, and an encoded
-/// [`BlobPtr`] when `blob` is set.
+/// `BlobPtr` when `blob` is set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EntryRef<'a> {
     pub key: &'a [u8],
@@ -245,15 +244,6 @@ impl PageMeta {
     /// Whether this region was read from a page stored compressed.
     pub fn is_stored_compressed(&self) -> bool {
         self.map_off != 0
-    }
-
-    /// Whether every block starts on a page boundary and spans whole pages,
-    /// as in a page built to be stored as its image.
-    pub fn blocks_fill_pages(&self) -> bool {
-        (0..self.n_blocks as usize).all(|i| {
-            let info = self.block(i);
-            (info.offset as usize).is_multiple_of(BLOCK_SIZE) && (info.len as usize).is_multiple_of(BLOCK_SIZE)
-        })
     }
 
     /// Offset of stored block `i` within the stored page.
@@ -550,6 +540,9 @@ impl Block {
 pub struct PageImage {
     pub bytes: Bytes,
     pub meta: PageMeta,
+    /// Whether blocks were padded to [`BLOCK_SIZE`] boundaries for direct
+    /// uncompressed storage, rather than laid out for per-block compression.
+    pub padded: bool,
 }
 
 impl PageImage {
@@ -563,7 +556,8 @@ impl PageImage {
         if meta.meta_off != meta_off {
             return Err(corruption("page metadata offset mismatch"));
         }
-        Ok(Self { bytes, meta })
+        let padded = !meta.is_stored_compressed();
+        Ok(Self { bytes, meta, padded })
     }
 
     pub fn block(&self, i: usize) -> Result<Block> {
@@ -763,7 +757,7 @@ impl PageBuilder {
             Bytes::from(self.buf)
         };
         let meta = PageMeta::decode(bytes.slice(meta_off..), self.id).expect("fresh page decodes");
-        PageImage { bytes, meta }
+        PageImage { bytes, meta, padded: self.pad }
     }
 }
 
@@ -981,24 +975,6 @@ pub fn sample_ratio(image: &[u8], meta: &PageMeta, scratch: &mut [u8]) -> Option
     fit_ratio(&mut ratios)
 }
 
-/// Compares a key against an optional exclusive upper bound.
-pub fn below(key: &[u8], hi: Option<&[u8]>) -> bool {
-    hi.is_none_or(|hi| key < hi)
-}
-
-/// Whether `key` lies in `[lo, hi)`.
-pub fn in_range(key: &[u8], lo: &[u8], hi: Option<&[u8]>) -> bool {
-    key >= lo && below(key, hi)
-}
-
-pub fn bound_ref(b: &Bound<Bytes>) -> Bound<&[u8]> {
-    match b {
-        Bound::Included(k) => Bound::Included(&k[..]),
-        Bound::Excluded(k) => Bound::Excluded(&k[..]),
-        Bound::Unbounded => Bound::Unbounded,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1043,7 +1019,7 @@ mod tests {
     fn sealed(page: PageImage) -> PageImage {
         let mut bytes = page.bytes.to_vec();
         seal_blocks(&mut bytes, &page.meta);
-        PageImage { bytes: Bytes::from(bytes), meta: page.meta }
+        PageImage { bytes: Bytes::from(bytes), meta: page.meta, padded: page.padded }
     }
 
     /// Builds a page of `n` entries whose values repeat a pattern of

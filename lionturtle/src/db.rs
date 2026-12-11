@@ -68,7 +68,7 @@ pub struct Options {
     pub merge_threads: usize,
     /// Spread each background checkpoint's I/O over most of the time the
     /// next memtable takes to fill, rather than run it at full speed, so
-    /// client reads queue behind less of it. See [`PACE_SHARE`].
+    /// client reads queue behind less of it. See `PACE_SHARE`.
     pub pace_checkpoints: bool,
     /// Write whole log segments of zeros ahead of the memtables that use
     /// them, so that a durable write overwrites allocated space instead of
@@ -80,7 +80,7 @@ pub struct Options {
     ///
     /// Opening a store with no segment to reuse writes the first one before
     /// it returns. After that a background thread writes one whenever none
-    /// is kept, spread over [`PREPARE_LOG_SECS`] or half the time the
+    /// is kept, spread over `PREPARE_LOG_SECS` or half the time the
     /// active memtable takes to fill, whichever is shorter, in a file the
     /// log is not writing. A memtable that fills before its segment is
     /// ready gets a new, empty one, which grows as it is written.
@@ -156,6 +156,34 @@ impl Default for Options {
 }
 
 impl Options {
+    fn validate(&self) -> Result<()> {
+        let invalid = |msg: &str| Error::InvalidArgument(msg.into());
+        if self.max_frozen == 0 {
+            return Err(invalid("max_frozen must be at least 1"));
+        }
+        let max_slot = crate::pagestore::MIN_SLOT << (crate::pagestore::CLASSES - 1);
+        let max_leaf = max_slot / 4;
+        if self.tree.leaf_size == 0 || self.tree.leaf_size > max_leaf {
+            return Err(invalid("tree.leaf_size must be between 1 and 512 MiB"));
+        }
+        if self.checkpoint_distance.max(1).checked_mul(self.tree.leaf_size).is_none() {
+            return Err(invalid("checkpoint_distance * tree.leaf_size overflows"));
+        }
+        if self.tree.max_levels == 0 {
+            return Err(invalid("tree.max_levels must be at least 1"));
+        }
+        if self.tree.min_pivots == 0 {
+            return Err(invalid("tree.min_pivots must be at least 1"));
+        }
+        if self.tree.max_pivots < 2.max(self.tree.min_pivots.saturating_mul(2)) {
+            return Err(invalid("tree.max_pivots must be at least max(2, 2 * tree.min_pivots)"));
+        }
+        if self.tree.max_segments == 0 {
+            return Err(invalid("tree.max_segments must be at least 1"));
+        }
+        Ok(())
+    }
+
     fn memtable_limit(&self) -> u64 {
         self.checkpoint_distance.max(1) * self.tree.leaf_size
     }
@@ -229,7 +257,10 @@ struct PaddedCount(AtomicUsize);
 /// different threads update different lines. It only needs to reach zero
 /// once no writer can join.
 #[derive(Default)]
-struct Inflight([PaddedCount; INFLIGHT_SHARDS]);
+struct Inflight {
+    shards: [PaddedCount; INFLIGHT_SHARDS],
+    waiting: AtomicBool,
+}
 
 impl Inflight {
     /// The calling thread's shard.
@@ -243,15 +274,42 @@ impl Inflight {
 
     /// Counts a writer in on `shard`.
     fn enter(&self, shard: usize) {
-        self.0[shard].0.fetch_add(1, SeqCst);
+        self.shards[shard].0.fetch_add(1, SeqCst);
     }
 
     fn exit(&self, shard: usize) {
-        self.0[shard].0.fetch_sub(1, SeqCst);
+        self.shards[shard].0.fetch_sub(1, SeqCst);
+        if self.waiting.load(SeqCst) && self.is_zero() {
+            // SAFETY: no callback panics or calls into parking_lot.
+            unsafe { parking_lot_core::unpark_all(self as *const Inflight as usize, parking_lot_core::DEFAULT_UNPARK_TOKEN) };
+        }
     }
 
     fn is_zero(&self) -> bool {
-        self.0.iter().all(|c| c.0.load(SeqCst) == 0)
+        self.shards.iter().all(|c| c.0.load(SeqCst) == 0)
+    }
+
+    /// Waits until every writer counted into this memtable has exited.
+    fn wait_zero(&self) {
+        if self.is_zero() {
+            return;
+        }
+        for _ in 0..32 {
+            std::hint::spin_loop();
+            if self.is_zero() {
+                return;
+            }
+        }
+        self.waiting.store(true, SeqCst);
+        let key = self as *const Inflight as usize;
+        while !self.is_zero() {
+            let validate = || !self.is_zero();
+            // SAFETY: callback neither panics nor calls into parking_lot.
+            unsafe {
+                parking_lot_core::park(key, validate, || {}, |_, _| {}, parking_lot_core::DEFAULT_PARK_TOKEN, None);
+            }
+        }
+        self.waiting.store(false, Relaxed);
     }
 }
 
@@ -278,6 +336,8 @@ struct Commits {
     folded: AtomicU64,
     /// Held while folding committed batches into `visible`.
     fold_lock: Mutex<()>,
+    /// Threads currently parked waiting for `visible` or `folded` to advance.
+    waiters: AtomicUsize,
 }
 
 #[repr(align(128))]
@@ -293,6 +353,9 @@ struct CommitSlot {
 /// one, and a turn at the writer lock registers at most [`TURN_LIMIT`].
 const COMMIT_RING: u64 = 1024;
 
+/// Brief spin iterations before parking on `Commits` progress.
+const COMMIT_SPINS: u32 = 32;
+
 impl Commits {
     /// Tickets start at 1, so an empty slot names no batch.
     fn new(visible: u64) -> Self {
@@ -302,6 +365,7 @@ impl Commits {
             slots: (0..COMMIT_RING).map(|_| CommitSlot::default()).collect(),
             folded: AtomicU64::new(1),
             fold_lock: Mutex::new(()),
+            waiters: AtomicUsize::new(0),
         }
     }
 
@@ -313,10 +377,8 @@ impl Commits {
     /// under the writer lock, in ticket order.
     fn register(&self, ticket: u64, last: u64) {
         // A slot is reused once the batch a ring earlier has folded.
-        let mut spins = 0;
-        while self.folded.load(Acquire) + COMMIT_RING <= ticket {
-            self.fold();
-            backoff(&mut spins);
+        if self.folded.load(Acquire) + COMMIT_RING <= ticket {
+            self.wait_until(|| self.folded.load(Acquire) + COMMIT_RING > ticket);
         }
         let slot = self.slot(ticket);
         slot.last.store(last, Relaxed);
@@ -333,9 +395,11 @@ impl Commits {
 
     /// Advances `visible` over the committed batches at the front.
     fn fold(&self) {
+        let mut advanced = false;
         loop {
-            let Some(guard) = self.fold_lock.try_lock() else { return };
+            let Some(guard) = self.fold_lock.try_lock() else { break };
             let mut t = self.folded.load(Relaxed);
+            let start = t;
             loop {
                 let slot = self.slot(t);
                 if slot.state.load(Acquire) != t << 1 | 1 {
@@ -344,14 +408,21 @@ impl Commits {
                 self.visible.store(slot.last.load(Relaxed), Release);
                 t += 1;
             }
-            self.folded.store(t, Release);
+            if t > start {
+                self.folded.store(t, Release);
+                advanced = true;
+            }
             drop(guard);
             // A batch that committed while the lock was held, and found it
             // taken, leaves its folding to this thread.
             std::sync::atomic::fence(SeqCst);
             if self.slot(t).state.load(SeqCst) != t << 1 | 1 {
-                return;
+                break;
             }
+        }
+        if advanced && self.waiters.load(SeqCst) > 0 {
+            // SAFETY: no callback panics or calls into parking_lot.
+            unsafe { parking_lot_core::unpark_all(self as *const Commits as usize, parking_lot_core::DEFAULT_UNPARK_TOKEN) };
         }
     }
 
@@ -368,21 +439,42 @@ impl Commits {
 
     /// Waits until every batch ending at or below `upto` has committed.
     fn wait_visible(&self, upto: u64) -> u64 {
-        let mut spins = 0;
-        while self.visible.load(Acquire) < upto {
-            self.fold();
-            backoff(&mut spins);
+        if self.visible.load(Acquire) < upto {
+            self.wait_until(|| self.visible.load(Acquire) >= upto);
         }
         upto
     }
-}
 
-fn backoff(spins: &mut u32) {
-    if *spins < 64 {
-        std::hint::spin_loop();
-        *spins += 1;
-    } else {
-        std::thread::yield_now();
+    /// Spins briefly and then parks until `done()` returns true.
+    /// `done` must only read atomics (never lock into `parking_lot`).
+    #[cold]
+    fn wait_until(&self, done: impl Fn() -> bool) {
+        self.fold();
+        if done() {
+            return;
+        }
+        for _ in 0..COMMIT_SPINS {
+            std::hint::spin_loop();
+            if done() {
+                return;
+            }
+        }
+        let key = self as *const Commits as usize;
+        self.waiters.fetch_add(1, SeqCst);
+        while !done() {
+            // Fold outside `validate` (which runs under parking_lot's lock).
+            self.fold();
+            if done() {
+                break;
+            }
+            let validate = || !done();
+            // SAFETY: `validate` reads only atomics and never panics or calls
+            // into `parking_lot`.
+            unsafe {
+                parking_lot_core::park(key, validate, || {}, |_, _| {}, parking_lot_core::DEFAULT_PARK_TOKEN, None);
+            }
+        }
+        self.waiters.fetch_sub(1, Relaxed);
     }
 }
 
@@ -522,6 +614,9 @@ impl Drop for Epoch {
         loop {
             for ptr in &garbage.pages {
                 self.io.evict(ptr.id);
+            }
+            for ptr in &garbage.blobs {
+                self.io.evict_blob(ptr.id);
             }
             self.io.store.free(garbage.pages);
             self.io.blobs.free(garbage.blobs);
@@ -737,7 +832,6 @@ struct Applier {
 struct Applied {
     mem: Arc<Mem>,
     root: Option<Subtree>,
-    created_files: bool,
     /// Pages written while the checkpoint applied. Any that a later batch
     /// superseded are garbage no committed tree references.
     written: Vec<PagePtr>,
@@ -750,12 +844,31 @@ struct Applied {
     wrote_blobs: bool,
 }
 
-/// An applied checkpoint's tree, whether it created an arena file, and the
-/// pages it wrote while applying.
-type Checkpointed = (Option<Subtree>, bool, Vec<PagePtr>);
+/// An applied checkpoint's tree and the pages it wrote while applying.
+type Checkpointed = (Option<Subtree>, Vec<PagePtr>);
 
 /// The blobs written while cutting a checkpoint's batches.
 type Built = Vec<BlobPtr>;
+
+/// Seconds spent in each checkpoint stage, plus writer stall and pacer wait
+/// times.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StageSecs {
+    pub build: f64,
+    pub apply: f64,
+    pub write: f64,
+    pub sync: f64,
+    pub commit: f64,
+    pub stall: f64,
+    pub pace: f64,
+}
+
+impl StageSecs {
+    /// Returns `[build, apply, write, sync, commit, stall, pace]`.
+    pub fn as_array(self) -> [f64; 7] {
+        [self.build, self.apply, self.write, self.sync, self.commit, self.stall, self.pace]
+    }
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct DbStats {
@@ -786,10 +899,8 @@ pub struct DbStats {
     pub blob_bytes_written: u64,
     pub blob_reads: u64,
     pub arena_bytes: u64,
-    /// Seconds in each checkpoint stage: build, apply, write, sync, commit;
-    /// then seconds writers stalled, and seconds checkpoint I/O waited on
-    /// its pace.
-    pub stage_secs: [f64; 7],
+    /// Seconds in each checkpoint stage, plus writer stall and pacer waits.
+    pub stage_secs: StageSecs,
 }
 
 struct Inner {
@@ -893,11 +1004,13 @@ impl Db {
     /// Opens the store in `storage`, creating it if empty, and recovers the
     /// last checkpoint plus every logged write after it.
     pub fn open(storage: Arc<dyn Storage>, opts: Options) -> Result<Self> {
+        opts.validate()?;
+        let lock = storage.lock()?;
         let sb = match Superblock::load(&*storage) {
             Ok(Some(sb)) => sb,
             // Creating the superblock is the first durable step of a new
             // store. If nothing else exists, a crash interrupted creation.
-            Ok(None) | Err(Error::Corruption(_)) if storage.list()?.iter().all(|n| n == "superblock") => {
+            Ok(None) | Err(Error::Corruption(_)) if storage.list()?.iter().all(|n| n == "superblock" || n == crate::storage::LOCK_FILE) => {
                 let sb = Superblock { next_page_id: 1, ..Default::default() };
                 sb.create(&*storage)?;
                 sb
@@ -953,7 +1066,7 @@ impl Db {
                 storage.sync_dir()?;
             }
             storage.open(&wal::segment_name(id), false)?.sync_data()?;
-            if std::env::var_os("TURTLEKV_DEBUG").is_some() {
+            if crate::debug_enabled() {
                 eprintln!("recovery: sb {sb:?}, segment {id}: {} -> {} {:?}", last_seq, r.last_seq, r.end);
             }
             last_seq = r.last_seq;
@@ -974,13 +1087,16 @@ impl Db {
         let logged: Vec<BlobPtr> = replayed.blobs.lock().iter().map(|&(_, blob)| blob).collect();
         let live_vec: Vec<PagePtr> = live.iter().copied().collect();
         let live_blobs: Vec<PagePtr> = blobs.counts.keys().chain(&logged).map(BlobPtr::page_ptr).collect();
-        let io = Arc::new(PageIo::new(
-            PageStore::open(storage.clone(), &live_vec)?,
-            PageStore::open_blobs(storage.clone(), &live_blobs, FREE_BLOB_MEMTABLES * opts.memtable_limit())?,
-            opts.cache_bytes,
-            max_image,
-            opts.compression,
-        ));
+        let io = Arc::new(
+            PageIo::new(
+                PageStore::open(storage.clone(), &live_vec)?,
+                PageStore::open_blobs(storage.clone(), &live_blobs, FREE_BLOB_MEMTABLES * opts.memtable_limit())?,
+                opts.cache_bytes,
+                max_image,
+                opts.compression,
+            )
+            .with_lock(lock),
+        );
         io.store.punch_free();
         io.blobs.punch_free();
         io.counters.blobs_live.store(blobs.counts.len() as u64, Relaxed);
@@ -1008,13 +1124,17 @@ impl Db {
         let live_versions = Arc::new(AtomicUsize::new(0));
         let version =
             Version { active: active.clone(), frozen, tree: root, _epoch: epoch.clone(), _live: LiveVersion::new(&live_versions) };
-        let merge_pool = (opts.tree.parallel && opts.merge_threads > 0).then(|| {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(opts.merge_threads)
-                .thread_name(|i| format!("lionturtle-merge-{i}"))
-                .build()
-                .expect("build merge pool")
-        });
+        let merge_pool = if opts.tree.parallel && opts.merge_threads > 0 {
+            Some(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(opts.merge_threads)
+                    .thread_name(|i| format!("lionturtle-merge-{i}"))
+                    .build()
+                    .map_err(std::io::Error::other)?,
+            )
+        } else {
+            None
+        };
         let inner = Arc::new(Inner {
             storage,
             next_page_id: AtomicU64::new(sb.next_page_id),
@@ -1060,10 +1180,22 @@ impl Db {
         if inner.opts.background {
             let prepare = inner.opts.preallocate_log.then_some(("lionturtle-log", Stage::PrepareLog));
             for (name, stage) in [("lionturtle-apply", Stage::Apply), ("lionturtle-commit", Stage::Commit)].into_iter().chain(prepare) {
-                let inner = inner.clone();
-                workers.push(
-                    std::thread::Builder::new().name(name.into()).spawn(move || inner.stage_loop(stage)).expect("spawn checkpoint thread"),
-                );
+                let inner_clone = inner.clone();
+                match std::thread::Builder::new().name(name.into()).spawn(move || inner_clone.stage_loop(stage)) {
+                    Ok(handle) => workers.push(handle),
+                    Err(e) => {
+                        inner.shutdown.store(true, SeqCst);
+                        inner.io.pacer.shutdown();
+                        {
+                            let _g = inner.signal_lock.lock();
+                            inner.signal.notify_all();
+                        }
+                        for w in workers {
+                            let _ = w.join();
+                        }
+                        return Err(e.into());
+                    }
+                }
             }
         }
         Ok(Self { inner, workers })
@@ -1276,16 +1408,15 @@ impl Db {
             blob_bytes_written: c.blob_bytes_written.load(Relaxed),
             blob_reads: c.blob_reads.load(Relaxed),
             arena_bytes: inner.io.store.arena_bytes() + inner.io.blobs.arena_bytes(),
-            stage_secs: [
-                &inner.timing.build_ns,
-                &inner.timing.apply_ns,
-                &inner.timing.write_ns,
-                &inner.timing.sync_ns,
-                &inner.timing.commit_ns,
-                &inner.timing.stall_ns,
-                &inner.io.pacer.waited_ns,
-            ]
-            .map(|c| c.load(Relaxed) as f64 / 1e9),
+            stage_secs: StageSecs {
+                build: inner.timing.build_ns.load(Relaxed) as f64 / 1e9,
+                apply: inner.timing.apply_ns.load(Relaxed) as f64 / 1e9,
+                write: inner.timing.write_ns.load(Relaxed) as f64 / 1e9,
+                sync: inner.timing.sync_ns.load(Relaxed) as f64 / 1e9,
+                commit: inner.timing.commit_ns.load(Relaxed) as f64 / 1e9,
+                stall: inner.timing.stall_ns.load(Relaxed) as f64 / 1e9,
+                pace: inner.io.pacer.waited_ns.load(Relaxed) as f64 / 1e9,
+            },
         }
     }
 
@@ -1344,6 +1475,7 @@ impl Db {
 impl Drop for Db {
     fn drop(&mut self) {
         self.inner.shutdown.store(true, SeqCst);
+        self.inner.io.pacer.shutdown();
         {
             let _g = self.inner.signal_lock.lock();
             self.inner.signal.notify_all();
@@ -1430,26 +1562,42 @@ impl Inner {
         if ops.is_empty() {
             return Ok(());
         }
+        if u32::try_from(ops.len()).is_err() {
+            return Err(Error::InvalidArgument("too many ops in write batch".into()));
+        }
         let threshold = self.opts.blob_threshold;
+        // Count (4) + ops + first_seq (8) must fit in the WAL record's u32 length.
+        let mut wal_body_len: u64 = 12;
         let (mut entry_bytes, mut user_bytes, mut ranges, mut large) = (0, 0, false, false);
         for op in ops {
             let op = op.op();
-            let (key, value) = match op {
+            let (key, value, op_wal) = match op {
                 OpRef::Put(key, value) => {
-                    large |= value.len() >= threshold;
-                    (key.len(), value.len())
+                    let is_blob = value.len() >= threshold;
+                    large |= is_blob;
+                    let op_wal = if is_blob {
+                        1 + 4 + key.len() as u64 + BlobPtr::ENCODED_LEN as u64
+                    } else {
+                        1 + 4 + key.len() as u64 + 4 + value.len() as u64
+                    };
+                    (key.len(), value.len(), op_wal)
                 }
-                OpRef::Delete(key) => (key.len(), 0),
+                OpRef::Delete(key) => (key.len(), 0, 1 + 4 + key.len() as u64),
                 OpRef::DeleteRange(start, end) => {
                     ranges = true;
                     if end.is_some_and(|e| e.len() > MAX_KEY_LEN) {
                         return Err(Error::InvalidArgument("range end too large".into()));
                     }
-                    (start.len(), end.map_or(0, <[u8]>::len))
+                    let op_wal = 1 + 4 + start.len() as u64 + 1 + end.map_or(0, |e| 4 + e.len() as u64);
+                    (start.len(), end.map_or(0, <[u8]>::len), op_wal)
                 }
             };
             if key > MAX_KEY_LEN || value > MAX_VALUE_LEN {
                 return Err(Error::InvalidArgument("key or value too large".into()));
+            }
+            wal_body_len = wal_body_len.saturating_add(op_wal);
+            if wal_body_len > u32::MAX as u64 {
+                return Err(Error::InvalidArgument("write batch exceeds maximum WAL record size".into()));
             }
             entry_bytes += op_entry_bytes(op);
             user_bytes += (key + value) as u64;
@@ -1972,9 +2120,7 @@ impl Inner {
         let Some(mem) = self.version.load().frozen.iter().rev().find(|m| m.id > applier.last_applied).cloned() else {
             return Ok(false);
         };
-        while !mem.inflight.is_zero() {
-            std::thread::yield_now();
-        }
+        mem.inflight.wait_zero();
         let ctx = Ctx { cfg: &self.opts.tree, io: &self.io, next_page_id: &self.next_page_id };
         // Pace the checkpoint of a memtable that filled, if no other frozen
         // memtable waits behind it, expecting as much I/O as the largest of
@@ -2069,7 +2215,7 @@ impl Inner {
         self.io.pacer.stop();
         let mut blobs = built?;
         let wrote_blobs = !blobs.is_empty();
-        let (root, created_files, written) = applied?;
+        let (root, written) = applied?;
         blobs.extend(mem.blobs.lock().iter().map(|&(_, blob)| blob));
         let mut recent = self.checkpoint_io.lock();
         if recent.len() == 3 {
@@ -2079,7 +2225,7 @@ impl Inner {
         drop(recent);
         applier.root = root.clone();
         applier.last_applied = mem.id;
-        self.pending.lock().push_back(Applied { mem, root, created_files, written, blobs, wrote_blobs });
+        self.pending.lock().push_back(Applied { mem, root, written, blobs, wrote_blobs });
         Ok(true)
     }
 
@@ -2117,18 +2263,17 @@ impl Inner {
             }
             let written = writer.finish();
             applied?;
-            let (mut created_files, written) = written?;
+            let written = written?;
             if let Some(r) = &root {
-                created_files |= tree::write_nodes(ctx, r)?;
+                tree::write_nodes(ctx, r)?;
             }
-            Ok((root, created_files, written))
+            Ok((root, written))
         })
     }
 
     /// Applies a checkpoint's batches and writes its pages on this thread,
     /// in an order that depends only on the batches.
     fn apply_then_write(&self, ctx: &Ctx, mut root: Option<Subtree>, batches: Receiver<Arc<DataPage>>) -> Result<Checkpointed> {
-        let mut created_files = false;
         let mut early = Vec::new();
         for batch in batches {
             let t = std::time::Instant::now();
@@ -2143,7 +2288,7 @@ impl Inner {
                 let pages = tree::unwritten_below_root(r);
                 if pages.iter().map(|p| p.meta.image_len()).sum::<u64>() > self.opts.cache_bytes / 2 {
                     let t = std::time::Instant::now();
-                    created_files |= tree::write_pages(ctx, &pages)?;
+                    tree::write_pages(ctx, &pages)?;
                     early.extend(pages.iter().filter_map(|p| p.ptr()));
                     self.timing.write_ns.fetch_add(since(t), Relaxed);
                 }
@@ -2151,10 +2296,10 @@ impl Inner {
         }
         let t = std::time::Instant::now();
         if let Some(r) = &root {
-            created_files |= tree::write_tree(ctx, r)?;
+            tree::write_tree(ctx, r)?;
         }
         self.timing.write_ns.fetch_add(since(t), Relaxed);
-        Ok((root, created_files, early))
+        Ok((root, early))
     }
 
     /// Makes the oldest applied checkpoint durable, commits it, and swaps it
@@ -2162,7 +2307,7 @@ impl Inner {
     fn commit_step(&self) -> Result<bool> {
         self.check_poisoned()?;
         let mut durable = self.durable.lock();
-        let Some(Applied { mem, root, created_files, written, blobs, wrote_blobs }) = self.pending.lock().pop_front() else {
+        let Some(Applied { mem, root, written, blobs, wrote_blobs }) = self.pending.lock().pop_front() else {
             return Ok(false);
         };
         let t = std::time::Instant::now();
@@ -2181,9 +2326,6 @@ impl Inner {
         if wrote_blobs {
             self.io.blobs.sync_new()?;
         }
-        if created_files {
-            self.storage.sync_dir()?;
-        }
         self.timing.sync_ns.fetch_add(since(t), Relaxed);
         let t = std::time::Instant::now();
         let sb = Superblock {
@@ -2197,7 +2339,7 @@ impl Inner {
             next_blob_id: durable.sb.next_blob_id,
         };
         sb.store(&*self.storage)?;
-        if std::env::var_os("TURTLEKV_DEBUG").is_some() {
+        if crate::debug_enabled() {
             eprintln!("commit {sb:?}");
         }
 
@@ -2511,6 +2653,9 @@ impl<'a> BlobReadAhead<'a> {
 /// An iterator over one snapshot's live entries, in either key order.
 pub struct DbIter(Walk);
 
+// `Forward` keeps `Merger`'s inline tournament arrays on the stack to avoid a
+// per-scan heap allocation.
+#[allow(clippy::large_enum_variant)]
 enum Walk {
     Forward(Forward),
     Reverse(Reverse),
@@ -2641,7 +2786,8 @@ struct MemSource {
     snapshot: u64,
     /// Versions at or below this are hidden by a range delete.
     hidden_below: u64,
-    buf: VecDeque<(Bytes, Value)>,
+    buf: Vec<(Bytes, Value)>,
+    pos: usize,
     start: Bound<Bytes>,
     /// The end of what the next refills read: the scan's end, or the
     /// current span's.
@@ -2657,29 +2803,45 @@ const MEM_CHUNK_MIN: usize = 8;
 const MEM_CHUNK_MAX: usize = 512;
 
 impl MemSource {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.pos >= self.buf.len()
+    }
+
+    #[inline]
+    fn front(&self) -> Option<&(Bytes, Value)> {
+        self.buf.get(self.pos)
+    }
+
+    #[inline]
+    fn pop_front(&mut self) {
+        self.pos += 1;
+    }
+
     /// Refills the buffer if it is empty and the memtable may hold more.
     fn fill(&mut self) {
-        if !self.buf.is_empty() || self.exhausted {
+        if !self.is_empty() || self.exhausted {
             return;
         }
-        let mut out = Vec::with_capacity(self.chunk);
+        self.buf.clear();
+        self.pos = 0;
         let start = match &self.start {
             Bound::Included(k) => Bound::Included(&k[..]),
             Bound::Excluded(k) => Bound::Excluded(&k[..]),
             Bound::Unbounded => Bound::Unbounded,
         };
         let (snapshot, hidden) = (self.snapshot, self.hidden_below);
-        self.mem.table.range(start, self.end.as_deref(), &|seq, _| seq <= snapshot && seq > hidden, self.chunk, &mut out);
-        self.exhausted = out.len() < self.chunk;
+        self.mem.table.range(start, self.end.as_deref(), &|seq, _| seq <= snapshot && seq > hidden, self.chunk, &mut self.buf);
+        self.exhausted = self.buf.len() < self.chunk;
         self.chunk = (self.chunk * 2).min(MEM_CHUNK_MAX);
-        if let Some((k, _)) = out.last() {
+        if let Some((k, _)) = self.buf.last() {
             self.start = Bound::Excluded(k.clone());
         }
-        self.buf.extend(out);
     }
 
+    #[inline]
     fn key(&self) -> Option<&[u8]> {
-        self.buf.front().map(|(k, _)| &k[..])
+        self.front().map(|(k, _)| &k[..])
     }
 }
 
@@ -2736,7 +2898,8 @@ impl Forward {
                 mem: m.clone(),
                 snapshot,
                 hidden_below: 0,
-                buf: VecDeque::new(),
+                buf: Vec::new(),
+                pos: 0,
                 start: Bound::Included(start_b.clone()),
                 end: end_b.clone(),
                 chunk: MEM_CHUNK_MIN,
@@ -2778,7 +2941,9 @@ impl Forward {
                 self.skip_tree = false;
                 self.tree.skip_to(io, self.span_end.as_deref())?;
             }
-            self.tree.settle(io)?;
+            if self.span_seq == 0 {
+                self.tree.settle(io)?;
+            }
             for m in &mut self.mems {
                 m.fill();
             }
@@ -2816,12 +2981,12 @@ impl Forward {
                 self.tree.advance(io)?;
                 return Ok(Some(out));
             }
-            if let Some((k, Value::Put(v))) = self.mems[w].buf.front() {
+            if let Some((k, Value::Put(v))) = self.mems[w].front() {
                 let out = f(EntryView::Mem(k, v));
-                consume_mem(&mut self.mems, &mut self.tree, io, w)?;
+                consume_mem(&mut self.mems, &mut self.tree, io, w, self.span_seq == 0)?;
                 return Ok(Some(out));
             }
-            consume_mem(&mut self.mems, &mut self.tree, io, w)?;
+            consume_mem(&mut self.mems, &mut self.tree, io, w, self.span_seq == 0)?;
         }
     }
 }
@@ -2837,7 +3002,7 @@ fn enter_span(overlay: &Overlay, mems: &mut [MemSource], end: Option<&Bytes>, at
         (Some(e), Some(u)) => Some(if e <= u { e.clone() } else { u.clone() }),
     };
     for m in mems {
-        debug_assert!(m.buf.is_empty());
+        debug_assert!(m.is_empty());
         m.start = Bound::Included(at.clone());
         m.end = fill_end.clone();
         m.hidden_below = seq;
@@ -2849,17 +3014,17 @@ fn enter_span(overlay: &Overlay, mems: &mut [MemSource], end: Option<&Bytes>, at
 
 /// Moves past memtable `w`'s front entry and the older entries for the same
 /// key that it shadows.
-fn consume_mem(mems: &mut [MemSource], tree: &mut TreeScan, io: &PageIo, w: usize) -> Result<()> {
+fn consume_mem(mems: &mut [MemSource], tree: &mut TreeScan, io: &PageIo, w: usize, check_tree: bool) -> Result<()> {
     for j in w + 1..mems.len() {
         let (l, r) = mems.split_at_mut(j);
         if r[0].key() == l[w].key() {
-            r[0].buf.pop_front();
+            r[0].pop_front();
         }
     }
-    if tree.peek().is_some_and(|(k, _)| Some(k) == mems[w].key()) {
+    if check_tree && tree.peek().is_some_and(|(k, _)| Some(k) == mems[w].key()) {
         tree.advance(io)?;
     }
-    mems[w].buf.pop_front();
+    mems[w].pop_front();
     Ok(())
 }
 
@@ -2887,5 +3052,90 @@ mod tests {
         assert_eq!(snap.seq(), 1);
         assert_eq!(snap.get(b"k1").unwrap().as_deref(), Some(&b"v1"[..]));
         assert_eq!(snap.get(b"k2").unwrap(), None);
+    }
+
+    /// Dropping a `Db` while a slow-paced background checkpoint is waiting in
+    /// the pacer must stop pacing and finish promptly.
+    #[test]
+    fn drop_stops_paced_checkpoint() {
+        let disk = Arc::new(SimStorage::new(12, FaultConfig::default()));
+        let opts = Options {
+            tree: TreeConfig { leaf_size: 4 << 10, max_pivots: 8, min_pivots: 2, max_levels: 3, ..TreeConfig::default() },
+            checkpoint_distance: 4,
+            cache_bytes: 64 << 10,
+            background: true,
+            merge_threads: 1,
+            pace_checkpoints: true,
+            ..Options::default()
+        };
+        let db = Db::open(disk, opts).unwrap();
+        // Start a very long pace schedule directly and trigger a background
+        // checkpoint so `lionturtle-apply` hits `pacer.take()`.
+        db.inner.io.pacer.start(crate::tree::io::Pace {
+            expected: 32 << 10,
+            target: std::time::Duration::from_secs(60),
+            progress: Box::new(|| 0.0),
+            fill: 0.75,
+        });
+        for i in 0..200u32 {
+            db.put(format!("k{i:05}").as_bytes(), &[b'v'; 64]).unwrap();
+        }
+        db.freeze().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let t = std::time::Instant::now();
+        drop(db);
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "Db::drop blocked for {:?}", t.elapsed());
+    }
+
+    /// Parked waiters on `Commits::wait_visible` and `Commits::register` wake
+    /// promptly when a delayed batch commits and folds.
+    #[test]
+    fn commits_park_and_wake_waiters() {
+        let commits = Arc::new(Commits::new(0));
+        commits.register(1, 10);
+        commits.register(2, 20);
+        // Batch 2 commits before batch 1, so `visible` stays at 0 until 1 commits.
+        commits.commit(2);
+        let c = commits.clone();
+        let waiter = std::thread::spawn(move || c.wait_visible(20));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(commits.waiters.load(SeqCst), 1);
+        commits.commit(1);
+        assert_eq!(waiter.join().unwrap(), 20);
+        assert_eq!(commits.waiters.load(SeqCst), 0);
+
+        // Fill the commit ring so `register` must park until the oldest slot folds.
+        let base = 3u64;
+        for i in 0..COMMIT_RING {
+            commits.register(base + i, 20 + i + 1);
+        }
+        let c = commits.clone();
+        let reg = std::thread::spawn(move || {
+            c.register(base + COMMIT_RING, 20 + COMMIT_RING + 1);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(commits.waiters.load(SeqCst), 1);
+        commits.commit(base);
+        reg.join().unwrap();
+        assert_eq!(commits.waiters.load(SeqCst), 0);
+    }
+
+    /// `Inflight::wait_zero` parks while writers remain active and wakes as
+    /// soon as the last writer exits.
+    #[test]
+    fn inflight_wait_zero_parks_and_wakes() {
+        let inflight = Arc::new(Inflight::default());
+        inflight.enter(0);
+        inflight.enter(1);
+        let inf = inflight.clone();
+        let waiter = std::thread::spawn(move || inf.wait_zero());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(inflight.waiting.load(SeqCst));
+        inflight.exit(0);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert!(inflight.waiting.load(SeqCst));
+        inflight.exit(1);
+        waiter.join().unwrap();
+        assert!(!inflight.waiting.load(SeqCst));
     }
 }

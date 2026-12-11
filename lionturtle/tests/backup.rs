@@ -690,3 +690,37 @@ fn backup_and_checkpoint_include_inflight_sync_write() {
     checkpoint.join().unwrap();
     assert_eq!(db.get(b"k3").unwrap().as_deref(), Some(&b"v3"[..]));
 }
+
+/// `Backup::archive_to` must validate stage upfront and replace `name`
+/// atomically via a temporary file so errors or partial reads never destroy
+/// an existing archive or leave stray temporary files behind.
+#[test]
+fn archive_to_preserves_existing_file_on_error_and_partial_read() {
+    let opts = options();
+    let src = disk(81);
+    let db = open(&src, &opts);
+    fill(&db);
+
+    let dest = disk(82);
+    db.backup(unlimited()).unwrap().archive_to(&dest, "store.backup").unwrap();
+    let original = file_bytes(&dest, "store.backup");
+
+    // A partially read backup must fail before touching `store.backup`.
+    let mut partial = db.backup(unlimited()).unwrap();
+    partial.read_exact(&mut [0u8; 16]).unwrap();
+    let err = partial.archive_to(&dest, "store.backup").unwrap_err();
+    assert!(matches!(err, lionturtle::Error::InvalidArgument(_)));
+    assert_eq!(file_bytes(&dest, "store.backup"), original);
+    assert_eq!(Storage::list(&dest).unwrap(), vec!["store.backup".to_string()]);
+
+    // A failure partway through writing must preserve `store.backup` and clean
+    // up the temporary file.
+    let mut faults = src.faults();
+    faults.read_error = 1.0;
+    let backup = db.backup(unlimited()).unwrap();
+    src.set_faults(faults);
+    assert!(backup.archive_to(&dest, "store.backup").is_err());
+    src.set_faults(FaultConfig::default());
+    assert_eq!(file_bytes(&dest, "store.backup"), original);
+    assert_eq!(Storage::list(&dest).unwrap(), vec!["store.backup".to_string()]);
+}

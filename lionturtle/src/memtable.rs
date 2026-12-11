@@ -494,8 +494,10 @@ impl BBTreeTable {
     fn return_keys<const N: usize>(&self, (start, len): (*mut u8, usize), ops: &[Entry<'_>; N], held: [bool; N]) {
         let unused: usize = ops.iter().zip(held).rev().take_while(|(_, held)| *held).map(|((key, _), _)| key.len()).sum();
         let (end, kept) = (len.next_multiple_of(8), (len - unused).next_multiple_of(8));
-        // SAFETY: the allocation ends `end` bytes past `start`.
-        self.arena.unalloc(unsafe { start.add(end) }, end - kept);
+        // SAFETY: the allocation ends `end` bytes past `start`, `end - kept`
+        // is an 8-byte multiple <= `end`, and the trailing unused key bytes
+        // are not referenced after this call.
+        unsafe { self.arena.unalloc(start.add(end), end - kept) };
     }
 }
 

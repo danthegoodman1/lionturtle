@@ -3,8 +3,7 @@
 //! [`crate::Db::backup`] brings every write made so far into the durable
 //! tree and returns a [`Backup`] of that checkpoint: its superblock, and
 //! each node page, data page and blob its tree references. The backup holds
-//! each of those slots until it has copied it (see
-//! [`crate::pagestore::PageStore::pin`]), while writes and checkpoints go
+//! each of those slots until it has copied it (via `PageStore::pin`), while writes and checkpoints go
 //! on. It reads each image past the page cache, verifies its checksums
 //! without decompressing it, and yields the checkpoint one of two ways:
 //!
@@ -50,6 +49,7 @@ use crate::tree::{self, io::PageIo};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const MAGIC: &[u8; 8] = b"LTBACKUP";
@@ -472,28 +472,39 @@ impl Backup {
     /// through the page cache held client p99 at 445 ms, against 27 ms past
     /// it.
     pub fn archive_to(self, dest: &dyn Storage, name: &str) -> Result<BackupInfo> {
-        match dest.remove(name) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
+        if self.stage != Stage::Header {
+            return Err(Error::InvalidArgument("the backup has been read as an archive".into()));
         }
-        let buffered = dest.open(name, true)?;
-        let direct = dest.open_direct(name, false)?;
-        let chunk = self.limiter.piece().min(1 << 20);
-        let mut sink = DirectSink { direct, buf: Aligned::default(), chunk, filled: 0, offset: 0 };
-        let info = self.write_to(&mut sink)?;
-        // Whole blocks go the way the rest did, and what is left of the
-        // last block through the page cache.
-        let whole = sink.filled - sink.filled % DIRECT_ALIGN;
-        let (blocks, tail) = sink.buf.padded(sink.chunk)[..sink.filled].split_at(whole);
-        if !blocks.is_empty() {
-            sink.direct.write_all_at(blocks, sink.offset)?;
+        static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+        let tmp = format!(".{name}.tmp-{}-{}", std::process::id(), NEXT_TMP.fetch_add(1, Ordering::Relaxed));
+        let write = || -> Result<BackupInfo> {
+            let buffered = dest.open(&tmp, true)?;
+            let direct = dest.open_direct(&tmp, false)?;
+            let chunk = self.limiter.piece().min(1 << 20);
+            let mut sink = DirectSink { direct, buf: Aligned::default(), chunk, filled: 0, offset: 0 };
+            let info = self.write_to(&mut sink)?;
+            // Whole blocks go the way the rest did, and what is left of the
+            // last block through the page cache.
+            let whole = sink.filled - sink.filled % DIRECT_ALIGN;
+            let (blocks, tail) = sink.buf.padded(sink.chunk)[..sink.filled].split_at(whole);
+            if !blocks.is_empty() {
+                sink.direct.write_all_at(blocks, sink.offset)?;
+            }
+            if !tail.is_empty() {
+                buffered.write_all_at(tail, sink.offset + whole as u64)?;
+            }
+            buffered.sync_data()?;
+            drop(sink);
+            drop(buffered);
+            dest.rename(&tmp, name)?;
+            dest.sync_dir()?;
+            Ok(info)
+        };
+        let res = write();
+        if res.is_err() {
+            let _ = dest.remove(&tmp);
         }
-        if !tail.is_empty() {
-            buffered.write_all_at(tail, sink.offset + whole as u64)?;
-        }
-        buffered.sync_data()?;
-        dest.sync_dir()?;
-        Ok(info)
+        res
     }
 
     fn header(&self) -> Vec<u8> {
@@ -571,11 +582,18 @@ impl Read for Backup {
 
 impl Drop for Backup {
     fn drop(&mut self) {
-        for image in &self.images[self.next..] {
-            let slot = image.slot();
-            let store = if matches!(image, Image::Blob(_)) { &self.io.blobs } else { &self.io.store };
-            store.unpin(slot.class, slot.slot);
+        let remaining = &self.images[self.next..];
+        if remaining.is_empty() {
+            return;
         }
+        self.io.store.unpin_many(remaining.iter().filter(|i| !matches!(i, Image::Blob(_))).map(|i| {
+            let slot = i.slot();
+            (slot.class, slot.slot)
+        }));
+        self.io.blobs.unpin_many(remaining.iter().filter(|i| matches!(i, Image::Blob(_))).map(|i| {
+            let slot = i.slot();
+            (slot.class, slot.slot)
+        }));
     }
 }
 

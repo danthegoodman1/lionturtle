@@ -632,3 +632,36 @@ fn concurrent_blob_writers_and_readers() {
     }
     db.check_invariants().unwrap();
 }
+
+/// Overwritten or deleted blobs are evicted from the value cache once the last
+/// epoch referencing them drops, rather than sitting dead in the cache and
+/// displacing live entries.
+#[test]
+fn overwritten_blobs_are_evicted_from_cache() {
+    let disk = SimStorage::new(17, FaultConfig::default());
+    let opts = Options { cache_bytes: 8 << 20, blob_threshold: 4096, ..options() };
+    let db = open(&disk, &opts);
+    for i in 0..20 {
+        db.put(&key(i), &value(i, 32_768)).unwrap();
+    }
+    db.checkpoint().unwrap();
+    for i in 0..20 {
+        assert_eq!(db.get(&key(i)).unwrap().unwrap().len(), 32_768);
+    }
+    let stats_cached = db.stats();
+    let non_image_before = stats_cached.cache_bytes - stats_cached.cache_image_bytes;
+    assert!(non_image_before >= 20 * 32_768, "expected 20 cached blobs, got {non_image_before} bytes");
+    // Hold a snapshot to keep the old epoch alive until we release it.
+    let snap = db.snapshot();
+    for i in 0..20 {
+        db.put(&key(i), b"small").unwrap();
+    }
+    db.checkpoint().unwrap();
+    // While the snapshot holds the old epoch, cached blobs stay available.
+    assert!(db.stats().cache_bytes - db.stats().cache_image_bytes >= 20 * 32_768);
+    drop(snap);
+    // Dropping the last epoch reference evicts every dead blob immediately.
+    let stats_after = db.stats();
+    let non_image_after = stats_after.cache_bytes - stats_after.cache_image_bytes;
+    assert!(non_image_after < 32_768, "dead blobs remained in cache: {non_image_after} bytes");
+}

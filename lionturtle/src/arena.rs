@@ -91,7 +91,7 @@ fn page_size() -> usize {
 /// Chunks that dropped arenas leave for new ones.
 ///
 /// The pool keeps every chunk it is given until [`trim`](Self::trim) finds
-/// that the chunk went unused for a whole [`TRIM_INTERVAL`]. While
+/// that the chunk went unused for a whole `TRIM_INTERVAL`. While
 /// memtables fill and drop faster than that, every chunk a new memtable
 /// takes is one an old memtable left, however many memtables are alive at
 /// once. A store that stops writing gives its idle chunks back to the
@@ -319,14 +319,22 @@ impl Arena {
     /// Returns the last `size` bytes of this thread's latest allocation,
     /// which end at `end`, to its block. A no-op unless that allocation was
     /// the thread's last from this arena.
+    ///
+    /// # Safety
+    ///
+    /// If `end` equals the current thread block cursor for this arena,
+    /// `size` must be a multiple of 8 not exceeding that latest allocation's
+    /// rounded size (so `end - size` stays within the current block and
+    /// aligned), and the caller must not access the reclaimed `[end - size,
+    /// end)` bytes afterwards.
     #[inline]
-    pub fn unalloc(&self, end: *mut u8, size: usize) {
+    pub unsafe fn unalloc(&self, end: *mut u8, size: usize) {
         THREAD_BLOCKS.with(|cell| {
             // SAFETY: as in `alloc`.
             let block = unsafe { &mut (*cell.as_ptr())[0] };
             if block.arena == self.id && block.cur == end {
-                // The allocation that ends at `end` spans at least `size`
-                // bytes of the block.
+                // SAFETY: caller guarantees `size` is 8-byte aligned and
+                // within the latest allocation ending at `end`.
                 block.cur = end.wrapping_sub(size);
             }
         });
@@ -390,6 +398,7 @@ impl Arena {
     }
 
     /// Bytes of chunks the arena holds.
+    #[cfg(test)]
     pub fn reserved(&self) -> usize {
         let s = self.state.lock();
         s.chunks.len() * self.pool.chunk_len + s.oversized.iter().map(|c| c.len).sum::<usize>()
@@ -462,12 +471,13 @@ mod tests {
     fn the_last_allocation_can_shrink() {
         let arena = Arena::new(ChunkPool::new(0));
         let a = arena.alloc(64).as_ptr();
-        // SAFETY: within the 64 bytes at `a`.
-        arena.unalloc(unsafe { a.add(64) }, 40);
+        // SAFETY: `a` was just allocated for 64 bytes, 40 is 8-byte aligned and <= 64.
+        unsafe { arena.unalloc(a.add(64), 40) };
         let b = arena.alloc(16).as_ptr();
         assert_eq!(b as usize, a as usize + 24);
         // An allocation that is no longer the last stays whole.
-        arena.unalloc(unsafe { a.add(24) }, 8);
+        // SAFETY: `a.add(24) != block.cur`, so `unalloc` is a no-op.
+        unsafe { arena.unalloc(a.add(24), 8) };
         assert_eq!(arena.alloc(8).as_ptr() as usize, b as usize + 16);
     }
 

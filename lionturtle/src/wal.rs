@@ -259,6 +259,7 @@ pub fn list_segments(storage: &dyn Storage) -> Result<Vec<u64>> {
 }
 
 /// Bytes a batch occupies in the log.
+#[cfg(test)]
 pub fn encoded_len(ops: &[WriteOp]) -> usize {
     let op_len = |op: &WriteOp| match op.op() {
         OpRef::Put(key, value) => 1 + 4 + key.len() + 4 + value.len(),
@@ -282,10 +283,12 @@ impl Body {
     /// pointer at an op's position, the op is a put whose value is in that
     /// blob, and the record carries the pointer; `blobs` may be empty.
     pub fn encode<O: Op>(&mut self, ops: &[O], blobs: &[Option<BlobPtr>]) {
+        debug_assert!(u32::try_from(ops.len()).is_ok(), "batch op count exceeds u32");
         let buf = &mut self.bytes;
         buf.clear();
         buf.extend_from_slice(&(ops.len() as u32).to_le_bytes());
         encode_ops(buf, ops, blobs);
+        debug_assert!(u32::try_from(buf.len() + 8).is_ok(), "WAL record length exceeds u32");
         let len = (buf.len() + 8) as u32;
         self.crc = crc32c::crc32c_append(crc32c::crc32c(&len.to_le_bytes()), buf);
     }
@@ -305,6 +308,7 @@ impl Body {
     }
 }
 
+#[cfg(test)]
 pub fn encode(buf: &mut Vec<u8>, first_seq: u64, ops: &[WriteOp]) {
     let mut body = Body::default();
     body.encode(ops, &[]);
@@ -350,7 +354,6 @@ fn encode_ops<O: Op>(buf: &mut Vec<u8>, ops: &[O], blobs: &[Option<BlobPtr>]) {
 /// Appends records to one segment. Records accumulate in memory until
 /// [`flush`](Self::flush) writes them or [`sync`](Self::sync) makes them durable.
 pub struct WalWriter {
-    id: u64,
     log: Arc<Log>,
 }
 
@@ -696,6 +699,7 @@ impl WalWriter {
     /// Creates segment `id`, over the kept segment `reuse` if given, and
     /// makes its directory entry durable. Its records pass through
     /// `buffers`: the last segment's, or `Buffers::default()` for new ones.
+    #[cfg(test)]
     pub fn create(storage: &dyn Storage, id: u64, reuse: Option<String>, buffers: Buffers) -> Result<Self> {
         Self::create_after(storage, id, reuse, buffers, None)
     }
@@ -760,19 +764,17 @@ impl WalWriter {
             unsettled: Mutex::new(settle),
             settled: AtomicBool::new(false),
         });
-        Ok(Self { id, log })
-    }
-
-    pub fn id(&self) -> u64 {
-        self.id
+        Ok(Self { log })
     }
 
     /// Takes the segment's buffers for a later segment; see
     /// [`Log::take_buffers`].
+    #[cfg(test)]
     pub fn take_buffers(&mut self) -> Buffers {
         self.log.take_buffers()
     }
 
+    #[cfg(test)]
     pub fn append(&mut self, first_seq: u64, ops: &[WriteOp]) {
         encode(&mut self.log.pending.lock().buf, first_seq, ops);
     }
@@ -780,10 +782,6 @@ impl WalWriter {
     /// Appends a record encoded ahead of time.
     pub fn append_body(&mut self, body: &Body, first_seq: u64) {
         body.append_to(&mut self.log.pending.lock().buf, first_seq);
-    }
-
-    pub fn buffered(&self) -> usize {
-        self.log.pending.lock().buf.len()
     }
 
     /// Total bytes appended, written or not.
@@ -796,10 +794,7 @@ impl WalWriter {
         self.log.clone()
     }
 
-    pub fn start_flush(&mut self) -> Flush {
-        self.log.start_flush()
-    }
-
+    #[cfg(test)]
     pub fn flush(&mut self) -> Result<()> {
         self.log.flush()
     }
@@ -838,6 +833,7 @@ pub struct Replay {
 /// A segment can end torn, or at a gap, and still be followed by valid
 /// segments: recovery leaves such a segment in place and logs new writes to
 /// the next one, whose sequence numbers continue from the last valid record.
+#[cfg(test)]
 pub fn replay(storage: &dyn Storage, id: u64, after_seq: u64, mut apply: impl FnMut(u64, WriteOp)) -> Result<Replay> {
     replay_blobs(storage, id, after_seq, |_| Ok(None), |seq, op, _| apply(seq, op))
 }

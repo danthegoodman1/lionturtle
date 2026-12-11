@@ -10,7 +10,7 @@ use crate::page::{self, BLOCK_SIZE, Block, Compression, PageBuilder, PageId, Pag
 use crate::pagestore::{PagePtr, PageStore};
 use crate::storage::DIRECT_ALIGN;
 use bytes::Bytes;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use quick_cache::sync::Cache;
 use std::cell::Cell;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -21,6 +21,9 @@ use std::time::{Duration, Instant};
 
 pub struct DataPage {
     pub meta: PageMeta,
+    /// Whether the in-memory image was built with blocks padded to
+    /// [`BLOCK_SIZE`] boundaries for direct uncompressed storage.
+    padded: bool,
     ptr: OnceLock<PagePtr>,
     /// Where each block starts in the stored page, for a page this process
     /// wrote compressed. A page read back from disk finds them in `meta`.
@@ -46,6 +49,7 @@ impl DataPage {
         meta.detach();
         Self {
             meta,
+            padded: image.padded,
             ptr: OnceLock::new(),
             stored_map: OnceLock::new(),
             pinned: Mutex::new(Some(image.bytes)),
@@ -56,7 +60,8 @@ impl DataPage {
     pub fn written(meta: PageMeta, ptr: PagePtr) -> Self {
         let lock = OnceLock::new();
         let _ = lock.set(ptr);
-        Self { meta, ptr: lock, stored_map: OnceLock::new(), pinned: Mutex::new(None), image_cached: AtomicBool::new(false) }
+        let padded = !meta.is_stored_compressed();
+        Self { meta, padded, ptr: lock, stored_map: OnceLock::new(), pinned: Mutex::new(None), image_cached: AtomicBool::new(false) }
     }
 
     pub fn id(&self) -> PageId {
@@ -241,9 +246,19 @@ pub struct Pace {
 /// allowing a burst later.
 #[derive(Default)]
 pub struct Pacer {
-    state: Mutex<Option<Schedule>>,
+    state: Mutex<PacerState>,
+    wake: Condvar,
     /// Nanoseconds checkpoint I/O has waited on the schedule.
     pub waited_ns: AtomicU64,
+}
+
+#[derive(Default)]
+struct PacerState {
+    schedule: Option<Schedule>,
+    /// Incremented whenever the schedule is replaced, stopped, or tightened,
+    /// so threads waiting in `take` wake immediately.
+    epoch: u64,
+    closed: bool,
 }
 
 struct Schedule {
@@ -284,22 +299,48 @@ impl Schedule {
 impl Pacer {
     pub fn start(&self, pace: Pace) {
         let now = Instant::now();
-        *self.state.lock() = Some(Schedule { pace, started: now, done: 0, next: now });
+        let mut g = self.state.lock();
+        if g.closed {
+            return;
+        }
+        g.schedule = Some(Schedule { pace, started: now, done: 0, next: now });
+        g.epoch += 1;
+        self.wake.notify_all();
     }
 
     /// Lets the running checkpoint's I/O proceed at full speed.
     pub fn stop(&self) {
-        *self.state.lock() = None;
+        let mut g = self.state.lock();
+        g.schedule = None;
+        g.epoch += 1;
+        self.wake.notify_all();
+    }
+
+    /// Stops any active schedule and prevents future schedules from starting,
+    /// so closing a store never blocks on paced background I/O.
+    pub fn shutdown(&self) {
+        let mut g = self.state.lock();
+        g.closed = true;
+        g.schedule = None;
+        g.epoch += 1;
+        self.wake.notify_all();
     }
 
     /// Brings the running checkpoint's deadline in to `within` from now, if
     /// it had longer: for a caller that waits on the checkpoint, and would
     /// rather it end soon than run at full speed.
     pub fn finish_within(&self, within: Duration) {
-        if let Some(s) = self.state.lock().as_mut() {
-            let deadline = s.started.elapsed() + within;
+        let now = Instant::now();
+        let mut g = self.state.lock();
+        if let Some(s) = g.schedule.as_mut() {
+            let deadline = now.duration_since(s.started) + within;
             if s.pace.target > deadline {
                 s.pace.target = deadline;
+                if s.next > now {
+                    s.next = now;
+                }
+                g.epoch += 1;
+                self.wake.notify_all();
             }
         }
     }
@@ -310,25 +351,28 @@ impl Pacer {
     /// throttled to 200 MB/s, switching a late checkpoint to whole-page writes
     /// and read-ahead held reads up to 190 ms, against 33 ms.
     pub fn pacing(&self) -> bool {
-        self.state.lock().is_some()
+        self.state.lock().schedule.is_some()
     }
 
     /// Accounts for `bytes` of checkpoint I/O about to start, first waiting
     /// for its turn on the schedule.
     pub fn take(&self, bytes: u64) {
-        let start = match self.state.lock().as_mut() {
-            Some(s) => s.claim(bytes, Instant::now()),
-            None => return,
-        };
-        // Re-check at least every 10 ms, since a stop lifts the pace.
-        while start > Instant::now() {
-            let wait = (start - Instant::now()).min(Duration::from_millis(10));
-            std::thread::sleep(wait);
-            self.waited_ns.fetch_add(wait.as_nanos() as u64, Relaxed);
-            if self.state.lock().is_none() {
+        let mut g = self.state.lock();
+        let now = Instant::now();
+        let Some(s) = g.schedule.as_mut() else { return };
+        let start = s.claim(bytes, now);
+        let epoch = g.epoch;
+        if start <= now {
+            return;
+        }
+        let waited_from = now;
+        while Instant::now() < start && g.schedule.is_some() && g.epoch == epoch {
+            if self.wake.wait_until(&mut g, start).timed_out() {
                 break;
             }
         }
+        let waited = Instant::now().saturating_duration_since(waited_from);
+        self.waited_ns.fetch_add(waited.as_nanos() as u64, Relaxed);
     }
 }
 
@@ -385,6 +429,9 @@ pub struct PageIo {
     /// at most [`MAX_CACHED_BLOB`], and an eighth of a cache shard, so one
     /// value displaces little of what its shard holds.
     cached_blob: u64,
+    /// Exclusive lock on the store's storage. Declared last so arena files and
+    /// caches drop before the lock is released.
+    _lock: Option<crate::storage::Lock>,
 }
 
 /// Share of a page that a block compressing at the learned ratio fills,
@@ -431,7 +478,16 @@ impl PageIo {
             max_write_buf: (max_image + max_image / 8) as usize + (2 << 20),
             block_target: AtomicUsize::new(BLOCK_SIZE),
             cached_blob: (cache_bytes / shards as u64 / 8).min(MAX_CACHED_BLOB),
+            _lock: None,
         }
+    }
+
+    /// Attaches the store's exclusive storage lock so it stays held until the
+    /// last handle referencing this `PageIo` (including snapshots, iterators,
+    /// and backups) drops.
+    pub fn with_lock(mut self, lock: crate::storage::Lock) -> Self {
+        self._lock = Some(lock);
+        self
     }
 
     /// A builder for a page this store will write, its blocks laid out for
@@ -634,8 +690,8 @@ impl PageIo {
     }
 
     /// Writes an unwritten page to a fresh slot, then moves its image from the
-    /// page into the cache. Returns true if an arena file was created.
-    pub fn write(&self, page: &DataPage) -> Result<bool> {
+    /// page into the cache.
+    pub fn write(&self, page: &DataPage) -> Result<()> {
         let image = page.pinned().expect("unwritten page is pinned");
         let pace = |n| self.pacer.take(n);
         // The stored page is built in an aligned buffer, checksummed as it
@@ -644,16 +700,16 @@ impl PageIo {
         // compresses, the latter's blocks are sampled, so the store notices
         // when they begin to compress well.
         let compress = self.compression == Compression::Lz4;
-        let (ptr, created) = if compress && !page.meta.blocks_fill_pages() {
+        let ptr = if compress && !page.padded {
             self.with_write_buf(page::compressed_bound(&page.meta), |out| {
                 let stored = page::compress_image(&image, &page.meta, out);
                 self.learn_ratio(stored.fit_ratio);
                 let padded = stored.len.next_multiple_of(DIRECT_ALIGN);
                 out[stored.len..padded].fill(0);
                 let ptr = self.store.allocate(page.id(), stored.len as u64, stored.meta_off)?;
-                let created = self.store.write_aligned(&ptr, &out[..padded], self.write_piece(), &pace)?;
+                self.store.write_aligned(&ptr, &out[..padded], self.write_piece(), &pace)?;
                 page.stored_map.set(stored.map).expect("page written once");
-                Ok::<_, crate::Error>((ptr, created))
+                Ok::<_, crate::Error>(ptr)
             })?
         } else {
             let len = image.len().next_multiple_of(DIRECT_ALIGN);
@@ -667,7 +723,8 @@ impl PageIo {
                 page::seal_blocks(&mut out[..image.len()], &page.meta);
                 out[image.len()..].fill(0);
                 let ptr = self.store.allocate(page.id(), image.len() as u64, page.meta.meta_off)?;
-                Ok::<_, crate::Error>((ptr, self.store.write_aligned(&ptr, out, self.write_piece(), &pace)?))
+                self.store.write_aligned(&ptr, out, self.write_piece(), &pace)?;
+                Ok::<_, crate::Error>(ptr)
             })?
         };
         self.counters.pages_written.fetch_add(1, Relaxed);
@@ -677,7 +734,7 @@ impl PageIo {
         self.cache.insert((page.id(), IMAGE), Cached::Image(image));
         page.ptr.set(ptr).expect("page written once");
         *page.pinned.lock() = None;
-        Ok(created)
+        Ok(())
     }
 
     /// Writes `value` as blob `id` to a fresh slot and returns its pointer.
@@ -756,6 +813,14 @@ impl PageIo {
     /// page ids are never reused.
     pub fn evict(&self, page: PageId) {
         self.cache.remove(&(page, IMAGE));
+    }
+
+    /// Drops a garbage blob's cached value so dead blobs do not displace live
+    /// entries from the cache.
+    pub fn evict_blob(&self, id: PageId) {
+        if self.cached_blob > 0 {
+            self.cache.remove(&(id, BLOB));
+        }
     }
 }
 
@@ -868,6 +933,46 @@ mod tests {
     }
 
     #[test]
+    fn finish_within_wakes_waiting_take_and_clamps_next() {
+        let pacer = Pacer::default();
+        pacer.start(pace(1000, 60_000, 0.0));
+        pacer.take(500);
+        let t = Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(50 * MS);
+                pacer.finish_within(50 * MS);
+            });
+            // Originally scheduled 30 s out; tightening must wake it promptly.
+            pacer.take(500);
+        });
+        assert!(t.elapsed() < Duration::from_secs(2), "waited {:?}", t.elapsed());
+        // Follow-up I/O also runs under the tightened deadline instead of the
+        // old 30 s schedule.
+        let t2 = Instant::now();
+        pacer.take(100);
+        assert!(t2.elapsed() < Duration::from_secs(1), "follow-up waited {:?}", t2.elapsed());
+    }
+
+    #[test]
+    fn shutdown_wakes_waiter_and_blocks_future_starts() {
+        let pacer = Pacer::default();
+        pacer.start(pace(1000, 60_000, 0.0));
+        pacer.take(500);
+        let t = Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(50 * MS);
+                pacer.shutdown();
+            });
+            pacer.take(500);
+        });
+        assert!(t.elapsed() < Duration::from_secs(2), "waited {:?}", t.elapsed());
+        pacer.start(pace(1000, 60_000, 0.0));
+        assert!(!pacer.pacing());
+    }
+
+    #[test]
     fn compressed_blocks_learn_to_fill_their_pages() {
         use crate::page::EntryRef;
         use crate::sim::{FaultConfig, SimStorage};
@@ -935,7 +1040,7 @@ mod tests {
                 b.push(EntryRef::new(&(next_id << 32 | i).to_be_bytes(), Some(&value)));
             }
             let page = DataPage::unwritten(b.finish(10));
-            let laid_out = !page.meta.blocks_fill_pages();
+            let laid_out = !page.padded;
             io.write(&page).unwrap();
             (laid_out, page.stored_compressed())
         };
@@ -951,5 +1056,38 @@ mod tests {
         // Once they stop, the store returns to storing images.
         let back = (0..6).position(|_| write(false) == (false, false));
         assert!(back.is_some_and(|n| n <= 4), "still compressing after {back:?} pages");
+    }
+
+    #[test]
+    fn unpadded_exact_page_multiple_blocks_still_compress() {
+        use crate::page::EntryRef;
+        use crate::sim::{FaultConfig, SimStorage};
+        let io = PageIo::open(std::sync::Arc::new(SimStorage::new(2, FaultConfig::default())), 1 << 20, 4 << 20, Compression::Lz4).unwrap();
+        // Each block holds 12B header + 6B entry header + 10B key + 4064B value + 4B offset = 4096B (exact BLOCK_SIZE).
+        let mut b = PageBuilder::with_capacity(1, 3 * BLOCK_SIZE).for_compression(BLOCK_SIZE);
+        let v = vec![b'a'; BLOCK_SIZE - 22 - 10];
+        b.push(EntryRef::new(b"k000000000", Some(&v)));
+        b.push(EntryRef::new(b"k000000001", Some(&v)));
+        let page = DataPage::unwritten(b.finish(10));
+        assert_eq!(page.meta.n_blocks, 2);
+        for i in 0..2 {
+            let info = page.meta.block(i);
+            assert_eq!(info.offset as usize % BLOCK_SIZE, 0);
+            assert_eq!(info.len as usize, BLOCK_SIZE);
+        }
+        assert!(!page.padded);
+        io.write(&page).unwrap();
+        assert!(page.stored_compressed(), "unpadded page with exact BLOCK_SIZE blocks must still compress");
+        // Drop the cached image and read back from disk to verify decoding.
+        io.evict(page.id());
+        let ptr = page.ptr().unwrap();
+        let reloaded = DataPage::written(io.load_meta(&ptr).unwrap(), ptr);
+        assert!(reloaded.stored_compressed());
+        let b0 = io.block(&reloaded, 0).unwrap();
+        assert_eq!(b0.entry(0).key, b"k000000000");
+        assert_eq!(b0.entry(0).value, Some(&v[..]));
+        let b1 = io.block(&reloaded, 1).unwrap();
+        assert_eq!(b1.entry(0).key, b"k000000001");
+        assert_eq!(b1.entry(0).value, Some(&v[..]));
     }
 }

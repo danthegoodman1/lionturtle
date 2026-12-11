@@ -19,71 +19,71 @@ Each section names its machine and setup. [How the benchmarks run](#how-the-benc
 
 ## YCSB at 50M records
 
-50M records of 8-byte keys and 120-byte values (6.4 GB of user data) on an EC2 i7ie.6xlarge (24 vCPUs, one instance-store NVMe drive under ext4), under a 4 GB memory cap that covers page cache, with the CPUs' C6 idle state disabled. Every engine got a 1 GB block cache, 128 MiB memtables and 16 client threads, and ran twice, each run on a freshly trimmed drive and the second pass in reverse order. The tables give the mean of the two passes, which agreed within 7%, except lionturtle's load with LZ4 (1,594 and 1,765 thousand inserts per second) and four of fjall's phases (8–13%). lionturtle ran version 0.6.0.
+50M records of 8-byte keys and 120-byte values (6.4 GB of user data) on an EC2 i7ie.6xlarge (24 vCPUs, one instance-store NVMe drive under ext4), under a 4 GB memory cap that covers page cache, with the CPUs' C6 idle state disabled. Every engine got a 1 GB block cache, 128 MiB memtables and 16 client threads, and ran twice, each run on a freshly trimmed drive and the second pass in reverse order. The tables give the mean of the two passes, which agreed within 5% across every phase and engine except fjall's workload E with LZ4 (50 and 46 thousand ops/s).
 
 With LZ4 on every engine, on values whose second half repeats the first (`--compression-ratio 0.5`), so they compress to about half their size:
 
 | Workload (thousand ops/s) | lionturtle | RocksDB | fjall | vs RocksDB |
 |---|--:|--:|--:|--:|
-| Load (inserts) | 1,680 | 1,053 | 416 | 1.60× |
-| A: 50% read, 50% update | 1,538 | 1,259 | 557 | 1.22× |
-| B: 95% read, 5% update | 1,558 | 1,419 | 1,130 | 1.10× |
-| C: 100% read | 1,642 | 1,364 | 1,136 | 1.20× |
-| E: 95% scan of up to 100 keys, 5% insert | 228 | 247 | 49 | 0.92× |
-| F: 50% read, 50% read-modify-write | 988 | 889 | 588 | 1.11× |
+| Load (inserts) | 1,758 | 1,016 | 401 | 1.73× |
+| A: 50% read, 50% update | 1,485 | 1,225 | 561 | 1.21× |
+| B: 95% read, 5% update | 1,515 | 1,288 | 1,077 | 1.18× |
+| C: 100% read | 1,545 | 1,330 | 1,120 | 1.16× |
+| E: 95% scan of up to 100 keys, 5% insert | 240 | 223 | 48 | 1.08× |
+| F: 50% read, 50% read-modify-write | 961 | 858 | 590 | 1.12× |
 | Write amplification during load | 4.0 | 4.4 | 5.1 | |
-| Disk after load (GB) | 5.2 | 4.7 | 4.5 | |
-| RSS during reads (GB) | 2.0 | 1.6 | 1.8 | |
+| Disk after load (GB) | 5.1 | 5.0 | 4.7 | |
+| RSS during reads (GB) | 2.1 | 1.7 | 1.8 | |
 
 | Read latency | lionturtle p99 | p99.9 | RocksDB p99 | p99.9 | fjall p99 | p99.9 |
 |---|--:|--:|--:|--:|--:|--:|
-| A | 120 µs | 232 µs | 111 µs | 276 µs | 120 µs | 229 µs |
-| B | 102 µs | 151 µs | 109 µs | 142 µs | 126 µs | 217 µs |
-| C | 101 µs | 127 µs | 109 µs | 140 µs | 125 µs | 213 µs |
-| E (scans) | 290 µs | 405 µs | 320 µs | 395 µs | 6.8 ms | 7.7 ms |
-| F | 110 µs | 209 µs | 112 µs | 209 µs | 129 µs | 239 µs |
+| A | 125 µs | 255 µs | 113 µs | 290 µs | 121 µs | 234 µs |
+| B | 103 µs | 162 µs | 111 µs | 156 µs | 128 µs | 221 µs |
+| C | 102 µs | 145 µs | 110 µs | 143 µs | 127 µs | 216 µs |
+| E (scans) | 287 µs | 402 µs | 331 µs | 415 µs | 6.5 ms | 7.6 ms |
+| F | 112 µs | 225 µs | 113 µs | 218 µs | 130 µs | 239 µs |
 
-Reads that hit memory took 0.6 µs at the median on C for lionturtle, 1.8 µs for RocksDB and 2.0 µs for fjall. Over C, lionturtle read 18 GB from the drive, RocksDB 26 GB and fjall 47 GB. Scan p50 on E was 37, 27 and 61 µs.
+Reads that hit memory took 0.6 µs at the median on C for lionturtle, 2.0 µs for RocksDB and 2.0 µs for fjall. Over C, lionturtle read 19 GB from the drive, RocksDB 26 GB and fjall 48 GB. Scan p50 on E was 32, 34 and 68 µs.
 
 | Write latency | lionturtle p99 | p99.9 | RocksDB p99 | p99.9 | fjall p99 | p99.9 |
 |---|--:|--:|--:|--:|--:|--:|
-| Load (inserts) | 24 µs | 58 µs | 26 µs | 323 µs | 296 µs | 483 µs |
-| A (updates) | 6 µs | 17 µs | 21 µs | 431 µs | 230 µs | 359 µs |
-| B (updates) | 4 µs | 13 µs | 13 µs | 427 µs | 22 µs | 112 µs |
-| E (inserts) | 5 µs | 15 µs | 17 µs | 134 µs | 20 µs | 32 µs |
-| F (read-modify-writes) | 112 µs | 226 µs | 121 µs | 521 µs | 170 µs | 280 µs |
+| Load (inserts) | 22 µs | 58 µs | 27 µs | 327 µs | 288 µs | 473 µs |
+| A (updates) | 5 µs | 15 µs | 20 µs | 435 µs | 221 µs | 345 µs |
+| B (updates) | 4 µs | 12 µs | 13 µs | 440 µs | 21 µs | 100 µs |
+| E (inserts) | 7 µs | 15 µs | 18 µs | 129 µs | 18 µs | 29 µs |
+| F (read-modify-writes) | 114 µs | 246 µs | 122 µs | 534 µs | 168 µs | 277 µs |
 
-Update p99.9 on A and B was 13–17 µs for lionturtle, 427–431 µs for RocksDB and 112–359 µs for fjall. A read-modify-write includes its read.
+Update p99.9 on A and B was 12–15 µs for lionturtle, 435–440 µs for RocksDB and 100–345 µs for fjall. A read-modify-write includes its read.
 
 Without compression, on random values:
 
 | Workload (thousand ops/s) | lionturtle | RocksDB | fjall | vs RocksDB |
 |---|--:|--:|--:|--:|
-| Load (inserts) | 1,520 | 1,017 | 402 | 1.49× |
-| A: 50% read, 50% update | 1,304 | 1,022 | 527 | 1.28× |
-| B: 95% read, 5% update | 1,171 | 973 | 776 | 1.20× |
-| C: 100% read | 1,234 | 954 | 786 | 1.29× |
-| E: 95% scan of up to 100 keys, 5% insert | 167 | 149 | 44 | 1.12× |
-| F: 50% read, 50% read-modify-write | 777 | 668 | 495 | 1.16× |
-| Write amplification during load | 5.9 | 7.7 | 8.9 | |
-| Disk after load (GB) | 8.4 | 9.1 | 7.9 | |
-| RSS during reads (GB) | 1.8 | 1.6 | 1.8 | |
+| Load (inserts) | 1,633 | 1,000 | 391 | 1.63× |
+| A: 50% read, 50% update | 1,304 | 1,008 | 524 | 1.29× |
+| B: 95% read, 5% update | 1,131 | 910 | 761 | 1.24× |
+| C: 100% read | 1,199 | 901 | 773 | 1.33× |
+| E: 95% scan of up to 100 keys, 5% insert | 176 | 142 | 46 | 1.24× |
+| F: 50% read, 50% read-modify-write | 771 | 651 | 490 | 1.18× |
+| Write amplification during load | 5.8 | 7.7 | 8.6 | |
+| Disk after load (GB) | 8.3 | 8.7 | 7.8 | |
+| RSS during reads (GB) | 2.0 | 1.6 | 1.9 | |
 
 | Read latency | lionturtle p99 | p99.9 | RocksDB p99 | p99.9 | fjall p99 | p99.9 |
 |---|--:|--:|--:|--:|--:|--:|
-| A | 129 µs | 291 µs | 124 µs | 379 µs | 135 µs | 447 µs |
-| B | 105 µs | 193 µs | 118 µs | 227 µs | 138 µs | 242 µs |
-| C | 103 µs | 146 µs | 117 µs | 222 µs | 136 µs | 237 µs |
-| E (scans) | 429 µs | 576 µs | 460 µs | 586 µs | 7.0 ms | 8.1 ms |
-| F | 117 µs | 265 µs | 121 µs | 258 µs | 143 µs | 298 µs |
+| A | 134 µs | 310 µs | 126 µs | 409 µs | 138 µs | 492 µs |
+| B | 105 µs | 213 µs | 119 µs | 234 µs | 139 µs | 243 µs |
+| C | 104 µs | 173 µs | 118 µs | 230 µs | 137 µs | 238 µs |
+| E (scans) | 426 µs | 559 µs | 484 µs | 599 µs | 6.5 ms | 7.7 ms |
+| F | 119 µs | 275 µs | 123 µs | 266 µs | 145 µs | 291 µs |
 
 | Write latency | lionturtle p99 | p99.9 | RocksDB p99 | p99.9 | fjall p99 | p99.9 |
 |---|--:|--:|--:|--:|--:|--:|
-| Load (inserts) | 31 µs | 73 µs | 29 µs | 348 µs | 303 µs | 501 µs |
-| A (updates) | 7 µs | 21 µs | 22 µs | 476 µs | 202 µs | 319 µs |
-| B (updates) | 4 µs | 13 µs | 14 µs | 409 µs | 20 µs | 94 µs |
-| E (inserts) | 9 µs | 17 µs | 18 µs | 90 µs | 19 µs | 31 µs |
-| F (read-modify-writes) | 119 µs | 289 µs | 134 µs | 554 µs | 171 µs | 329 µs |
+| Load (inserts) | 26 µs | 72 µs | 28 µs | 350 µs | 291 µs | 478 µs |
+| A (updates) | 6 µs | 19 µs | 21 µs | 477 µs | 195 µs | 310 µs |
+| B (updates) | 4 µs | 13 µs | 14 µs | 419 µs | 20 µs | 98 µs |
+| E (inserts) | 10 µs | 17 µs | 18 µs | 94 µs | 19 µs | 30 µs |
+| F (read-modify-writes) | 122 µs | 291 µs | 136 µs | 567 µs | 171 µs | 322 µs |
 
 ## YCSB at 400M records
 
@@ -155,9 +155,9 @@ Without compression, on random values:
 
 ## Where lionturtle wins and where it pays
 
-- **Writes.** A checkpoint merges a whole memtable into the tree at once, and buffer levels absorb several checkpoints before data reaches the leaves. At 50M records with LZ4, loads lead by 1.60×, and the mixed workloads A and F by 1.11–1.22×.
+- **Writes.** A checkpoint merges a whole memtable into the tree at once, and buffer levels absorb several checkpoints before data reaches the leaves. At 50M records with LZ4, loads lead by 1.73×, and the mixed workloads A and F by 1.12–1.21×.
 - **Point reads.** A get checks the memtables, skipping any whose Bloom filter rules the key out, then walks root to leaf. At each node it checks one Bloom filter per buffer level and reads at most one 4 KiB block. Page metadata (block index and filters) stays in memory, so a miss in the cache costs one device read.
-- **Scans.** A scan merges the leaf with every buffer level on its root-to-leaf path: up to nine sorted runs with the default four levels. In a cold key range each run can need its own device read. A scan starts those reads together before reading any, along with the leaf's next block when it expects to read more than half a block, so a cold range costs about one read latency. Background threads start them, because starting a read allocates page cache, and under a memory limit each allocation can wait milliseconds to reclaim memory. An LSM tree keeps about 90% of its data in the last level, so its scans touch fewer runs. At 50M records with LZ4, RocksDB's scans ran 8% faster than lionturtle's, with a median of 27 µs against 37. At 400M records with LZ4, lionturtle's scans ran 1.11 times RocksDB's rate, with p99.9 of 514 µs against 755 and a median of 58 µs against 49.
+- **Scans.** A scan merges the leaf with every buffer level on its root-to-leaf path: up to nine sorted runs with the default four levels. In a cold key range each run can need its own device read. A scan starts those reads together before reading any, along with the leaf's next block when it expects to read more than half a block, so a cold range costs about one read latency. Background threads start them, because starting a read allocates page cache, and under a memory limit each allocation can wait milliseconds to reclaim memory. An inline tournament tree with cached key prefixes merges the runs without heap allocation. At 50M records with LZ4, lionturtle's scans ran 1.08× RocksDB's rate, with a median of 32 µs against 34 and p99.9 of 402 µs against 415. At 400M records with LZ4, lionturtle's scans ran 1.11× RocksDB's rate, with p99.9 of 514 µs against 755 and a median of 58 µs against 49.
 - **Memory.** Page metadata stays resident: about 1 GB per 400M keys, outside the block cache. Memtables keep every version of a key until the next checkpoint, a dropped memtable's memory stays mapped for the next one until it goes unused for 30 seconds, a checkpoint holds the pages it creates until it writes them, up to half the cache, and each merge thread's allocator heap keeps buffers other threads freed. RSS at equal cache sizes runs above RocksDB's, which leaves less page cache under a cap: 2.5 GB against 1.3 GB under 128 durable writers in [Durable writes under load](#durable-writes-under-load).
 
 ## Durable writes under load

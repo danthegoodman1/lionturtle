@@ -31,12 +31,14 @@ pub use delete::{delete_ranges, live_keys};
 
 use crate::blob::BlobPtr;
 use crate::error::{Result, corruption};
-use crate::page::{EntryRef, PageBuilder, PageId, PageImage};
+#[cfg(test)]
+use crate::page::{EntryRef, PageImage};
+use crate::page::{PageBuilder, PageId};
 use crate::pagestore::PagePtr;
 use crate::types::{Value, cmp_keys, key_prefix};
 use bytes::Bytes;
 use codec::{Reader, put_bytes};
-use cursor::{LevelCursor, Merger, PageCursor, ReadMode, Source, merge_span};
+use cursor::{LevelCursor, Merger, PageCursor, ReadMode, Source, level_overlapping, merge_span};
 use io::{DataPage, PageIo};
 use ranges::KeyRanges;
 use std::collections::{HashMap, HashSet};
@@ -71,27 +73,6 @@ impl Default for TreeConfig {
             merge_readahead: 1 << 20,
             parallel: true,
         }
-    }
-}
-
-/// Cumulative nanoseconds in the main steps of `apply_batch`, for tuning.
-pub mod profile {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-
-    pub static PENDING: AtomicU64 = AtomicU64::new(0);
-    pub static INSERT: AtomicU64 = AtomicU64::new(0);
-    pub static EXTRACT: AtomicU64 = AtomicU64::new(0);
-    pub static LEAF: AtomicU64 = AtomicU64::new(0);
-    pub static RESHAPE: AtomicU64 = AtomicU64::new(0);
-
-    pub fn add(counter: &AtomicU64, since: std::time::Instant) {
-        counter.fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
-    }
-
-    /// Seconds in: pending-byte accounting, buffer inserts, flush
-    /// extraction, leaf merges, and splits/merges of nodes.
-    pub fn snapshot() -> [f64; 5] {
-        [&PENDING, &INSERT, &EXTRACT, &LEAF, &RESHAPE].map(|c| c.load(Relaxed) as f64 / 1e9)
     }
 }
 
@@ -554,7 +535,6 @@ fn choose_cut(segs: &[&Segment], lo: &[u8], hi: Option<&[u8]>, limit: u64) -> Op
 /// Moves the smallest-keyed leaf-sized prefix of pivot `p`'s buffered data
 /// into child `p`.
 fn flush_to_pivot(ctx: &Ctx, node: &mut Node, p: usize) -> Result<()> {
-    let t = std::time::Instant::now();
     let lo = node.pivots[p].clone();
     let hi = node.pivot_hi(p).cloned();
     let segs: Vec<&Segment> = node.levels.iter().flatten().filter(|s| s.overlaps(&lo, hi.as_deref())).collect();
@@ -577,7 +557,6 @@ fn flush_to_pivot(ctx: &Ctx, node: &mut Node, p: usize) -> Result<()> {
         }
         None => 0,
     };
-    profile::add(&profile::EXTRACT, t);
     if pages.is_empty() {
         return Ok(());
     }
@@ -592,12 +571,7 @@ fn flush_to_pivot(ctx: &Ctx, node: &mut Node, p: usize) -> Result<()> {
 /// viable pieces it became (possibly none, if a leaf emptied).
 fn apply_to_child(ctx: &Ctx, child: Subtree, batch: Batch, lo: &Bytes, hi: Option<&Bytes>) -> Result<Vec<Piece>> {
     match child {
-        Subtree::Leaf(leaf) => {
-            let t = std::time::Instant::now();
-            let pieces = leaf_pieces(leaf_apply(ctx, Some(&leaf), &batch)?, lo);
-            profile::add(&profile::LEAF, t);
-            Ok(pieces)
-        }
+        Subtree::Leaf(leaf) => Ok(leaf_pieces(leaf_apply(ctx, Some(&leaf), &batch)?, lo)),
         Subtree::Node(n) => {
             debug_assert_eq!(&n.pivots[0], lo);
             debug_assert_eq!(n.hi.as_ref(), hi);
@@ -609,12 +583,8 @@ fn apply_to_child(ctx: &Ctx, child: Subtree, batch: Batch, lo: &Bytes, hi: Optio
 }
 
 fn node_apply(ctx: &Ctx, node: &mut Node, batch: Batch) -> Result<()> {
-    let t = std::time::Instant::now();
     add_pending(node, &batch);
-    profile::add(&profile::PENDING, t);
-    let t = std::time::Instant::now();
     buffer_insert(ctx, node, batch)?;
-    profile::add(&profile::INSERT, t);
     flush_if_necessary(ctx, node, false)
 }
 
@@ -751,14 +721,7 @@ fn concat_nodes(a: &Node, b: &Node) -> Node {
 }
 
 /// Splits a node that has too many pivots or segments into viable halves.
-fn split_if_needed(ctx: &Ctx, node: Node) -> Result<Vec<Node>> {
-    let t = std::time::Instant::now();
-    let out = split_if_needed_inner(ctx, node);
-    profile::add(&profile::RESHAPE, t);
-    out
-}
-
-fn split_if_needed_inner(ctx: &Ctx, mut node: Node) -> Result<Vec<Node>> {
+fn split_if_needed(ctx: &Ctx, mut node: Node) -> Result<Vec<Node>> {
     fix_undersized_children(ctx, &mut node)?;
     if node.segment_count() > ctx.cfg.max_segments {
         flush_if_necessary(ctx, &mut node, true)?;
@@ -1111,7 +1074,7 @@ impl TreeScan {
             let mut first_blocks: Vec<(&DataPage, usize)> = Vec::new();
             for n in &path {
                 for level in &n.levels {
-                    let first = level.iter().find_map(|s| {
+                    let first = level_overlapping(level, &start, hi.as_deref()).iter().find_map(|s| {
                         let key = live_start(s, &start).filter(|k| hi.as_deref().is_none_or(|h| *k < h))?;
                         s.page.meta.find_block(key).map(|b| (&*s.page, b))
                     });
@@ -1134,13 +1097,18 @@ impl TreeScan {
             }
             io.prefetch(&first_blocks);
         }
-        let mut sources: Vec<Source> = Vec::new();
+        let mut sources: Vec<Source> = Vec::with_capacity(path.len() * 4 + 1);
         for n in &path {
             for level in &n.levels {
-                sources.push(Source::Level(LevelCursor::new(io, level, &start, hi.as_deref(), ReadMode::Cached)?));
+                if let Some(src) = LevelCursor::open_source(io, level, &start, hi.as_ref(), ReadMode::Cached)? {
+                    sources.push(src);
+                }
             }
         }
-        sources.push(Source::Page(PageCursor::new(io, leaf.clone(), &start, hi.clone(), KeyRanges::new(), ReadMode::Cached)?));
+        let leaf_cursor = PageCursor::new(io, leaf.clone(), &start, hi.clone(), KeyRanges::new(), ReadMode::Cached)?;
+        if leaf_cursor.peek().is_some() {
+            sources.push(Source::Page(leaf_cursor));
+        }
         self.merger = Some(Merger::new(sources));
         self.next_start = match (&hi, &self.end) {
             (Some(h), Some(e)) if h >= e => None,
@@ -1222,6 +1190,14 @@ impl TreeScan {
             self.next_start = None;
             return Ok(());
         };
+        if self.merger.is_none() {
+            if let Some(next) = &self.next_start
+                && cmp_keys(next, key).is_lt()
+            {
+                self.next_start = self.end.as_ref().is_none_or(|e| key < &e[..]).then(|| Bytes::copy_from_slice(key));
+            }
+            return Ok(());
+        }
         for _ in 0..STEPS {
             self.settle(io)?;
             match self.peek() {
@@ -1235,6 +1211,7 @@ impl TreeScan {
     }
 
     /// The next live entry, its value read from its blob if it lives in one.
+    #[cfg(test)]
     pub fn next(&mut self, io: &PageIo) -> Result<Option<(Bytes, Bytes)>> {
         self.settle(io)?;
         let Some((key, found)) = self.peek_found()? else { return Ok(None) };
@@ -1372,14 +1349,13 @@ fn decode_node(raw: &Bytes, id: PageId) -> Result<DecodedNode> {
 }
 
 /// Writes every unwritten page of the tree: data pages first (in parallel when
-/// configured), then nodes bottom-up. Returns whether an arena file was
-/// created, which requires a directory sync before the checkpoint commits.
-pub fn write_tree(ctx: &Ctx, root: &Subtree) -> Result<bool> {
+/// configured), then nodes bottom-up.
+pub fn write_tree(ctx: &Ctx, root: &Subtree) -> Result<()> {
     let mut pages: Vec<Arc<DataPage>> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     collect_unwritten(root, &mut pages, &mut seen);
-    let created = write_pages(ctx, &pages)?;
-    Ok(write_nodes(ctx, root)? | created)
+    write_pages(ctx, &pages)?;
+    write_nodes(ctx, root)
 }
 
 /// Every unwritten data page of the tree.
@@ -1403,10 +1379,9 @@ pub fn unwritten_below_root(root: &Subtree) -> Vec<Arc<DataPage>> {
     pages
 }
 
-/// Writes data pages, in parallel when configured. Returns whether an
-/// arena file was created.
-pub fn write_pages(ctx: &Ctx, pages: &[Arc<DataPage>]) -> Result<bool> {
-    Ok(if ctx.cfg.parallel {
+/// Writes data pages, in parallel when configured.
+pub fn write_pages(ctx: &Ctx, pages: &[Arc<DataPage>]) -> Result<()> {
+    if ctx.cfg.parallel {
         // Buffered writes to one file serialize on its inode lock, so write
         // each arena file from one thread.
         use rayon::prelude::*;
@@ -1416,21 +1391,19 @@ pub fn write_pages(ctx: &Ctx, pages: &[Arc<DataPage>]) -> Result<bool> {
             by_class.entry(class).or_default().push(p);
         }
         let groups: Vec<Vec<&Arc<DataPage>>> = by_class.into_values().collect();
-        let write_group = |group: &Vec<&Arc<DataPage>>| -> Result<bool> {
-            let mut any = false;
+        let write_group = |group: &Vec<&Arc<DataPage>>| -> Result<()> {
             for p in group {
-                any |= ctx.io.write(p)?;
+                ctx.io.write(p)?;
             }
-            Ok(any)
+            Ok(())
         };
-        groups.par_iter().map(write_group).collect::<Result<Vec<bool>>>()?.into_iter().any(|c| c)
+        groups.par_iter().try_for_each(write_group)
     } else {
-        let mut any = false;
         for p in pages {
-            any |= ctx.io.write(p)?;
+            ctx.io.write(p)?;
         }
-        any
-    })
+        Ok(())
+    }
 }
 
 fn collect_unwritten(t: &Subtree, out: &mut Vec<Arc<DataPage>>, seen: &mut std::collections::HashSet<PageId>) {
@@ -1456,10 +1429,6 @@ fn collect_unwritten(t: &Subtree, out: &mut Vec<Arc<DataPage>>, seen: &mut std::
     }
 }
 
-/// Whether writing pages created an arena file, and the pointers of the
-/// pages written.
-pub type Written = (bool, Vec<PagePtr>);
-
 /// Writes a checkpoint's data pages on threads of their own as the apply
 /// stage queues them, so writes overlap merges rather than follow them.
 ///
@@ -1470,7 +1439,7 @@ pub type Written = (bool, Vec<PagePtr>);
 pub struct PageWriter<'scope> {
     shared: Arc<WriterShared>,
     queued: std::collections::HashSet<PageId>,
-    threads: Vec<std::thread::ScopedJoinHandle<'scope, Result<Written>>>,
+    threads: Vec<std::thread::ScopedJoinHandle<'scope, Result<Vec<PagePtr>>>>,
 }
 
 #[derive(Default)]
@@ -1501,14 +1470,13 @@ impl<'scope> PageWriter<'scope> {
             .map(|_| {
                 let shared = shared.clone();
                 scope.spawn(move || {
-                    let mut created = false;
                     let mut written = Vec::new();
                     loop {
                         let page = {
                             let mut s = shared.state.lock();
                             loop {
                                 if s.failed {
-                                    return Ok((created, written));
+                                    return Ok(written);
                                 }
                                 if !s.queue.is_empty() && (s.queued > s.reserve || s.finishing) {
                                     let page = s.queue.pop_front().expect("queue is not empty");
@@ -1518,7 +1486,7 @@ impl<'scope> PageWriter<'scope> {
                                     break page;
                                 }
                                 if s.finishing {
-                                    return Ok((created, written));
+                                    return Ok(written);
                                 }
                                 shared.changed.wait(&mut s);
                             }
@@ -1531,16 +1499,13 @@ impl<'scope> PageWriter<'scope> {
                             busy_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                             r
                         } else {
-                            Ok(false)
+                            Ok(())
                         };
                         let mut s = shared.state.lock();
                         s.writing -= len;
                         shared.changed.notify_all();
                         match r {
-                            Ok(c) => {
-                                created |= c;
-                                written.extend(page.ptr());
-                            }
+                            Ok(()) => written.extend(page.ptr()),
                             Err(e) => {
                                 s.failed = true;
                                 return Err(e);
@@ -1577,48 +1542,42 @@ impl<'scope> PageWriter<'scope> {
         !s.failed
     }
 
-    /// Writes the remaining queued pages. Returns whether an arena file was
-    /// created, and the pointers of every page written.
-    pub fn finish(self) -> Result<Written> {
+    /// Writes the remaining queued pages and returns the pointers of every
+    /// page written.
+    pub fn finish(self) -> Result<Vec<PagePtr>> {
         {
             let mut s = self.shared.state.lock();
             s.queue.retain(|p| Arc::strong_count(p) > 1);
             s.finishing = true;
         }
         self.shared.changed.notify_all();
-        let mut created = false;
         let mut written = Vec::new();
         let mut first_err = None;
         for t in self.threads {
             match t.join().expect("page writer panicked") {
-                Ok((c, w)) => {
-                    created |= c;
-                    written.extend(w);
-                }
+                Ok(w) => written.extend(w),
                 Err(e) => first_err = first_err.or(Some(e)),
             }
         }
-        first_err.map_or(Ok((created, written)), Err)
+        first_err.map_or(Ok(written), Err)
     }
 }
 
 /// Writes every unwritten node of the tree bottom-up, after its data pages.
-/// Returns whether an arena file was created.
-pub fn write_nodes(ctx: &Ctx, t: &Subtree) -> Result<bool> {
-    let Subtree::Node(n) = t else { return Ok(false) };
+pub fn write_nodes(ctx: &Ctx, t: &Subtree) -> Result<()> {
+    let Subtree::Node(n) = t else { return Ok(()) };
     if n.ptr().is_some() {
-        return Ok(false);
+        return Ok(());
     }
-    let mut created = false;
     for c in &n.children {
-        created |= write_nodes(ctx, c)?;
+        write_nodes(ctx, c)?;
     }
     let id = ctx.new_page_id();
     let raw = encode_node(n, id);
     let ptr = ctx.io.store.allocate(id, raw.len() as u64, raw.len() as u32)?;
-    created |= ctx.io.store.write(&ptr, &raw, ctx.io.write_piece(), &|n| ctx.io.pacer.take(n))?;
+    ctx.io.store.write(&ptr, &raw, ctx.io.write_piece(), &|n| ctx.io.pacer.take(n))?;
     n.ptr.set(ptr).expect("node written once");
-    Ok(created)
+    Ok(())
 }
 
 pub fn root_ptr(t: &Subtree) -> Option<(PagePtr, u32)> {
@@ -1735,23 +1694,6 @@ pub fn reachable(t: &Subtree, out: &mut std::collections::HashSet<PagePtr>, blob
             }
             for c in &n.children {
                 reachable(c, out, blob_pages);
-            }
-        }
-    }
-}
-
-/// Every data page id referenced by the tree, with its block count.
-pub fn data_pages(t: &Subtree, out: &mut HashMap<PageId, u32>) {
-    match t {
-        Subtree::Leaf(p) => {
-            out.insert(p.id(), p.meta.n_blocks);
-        }
-        Subtree::Node(n) => {
-            for seg in n.levels.iter().flatten() {
-                out.insert(seg.page.id(), seg.page.meta.n_blocks);
-            }
-            for c in &n.children {
-                data_pages(c, out);
             }
         }
     }
@@ -1876,6 +1818,7 @@ fn check_subtree(io: &PageIo, cfg: &TreeConfig, t: &Subtree, lo: &Bytes, hi: Opt
 }
 
 /// Builds a page from sorted `(key, value)` pairs; for tests and batching.
+#[cfg(test)]
 pub fn page_from_entries<'a>(id: PageId, entries: impl IntoIterator<Item = EntryRef<'a>>, filter_bits: u32) -> PageImage {
     let mut b = PageBuilder::new(id);
     for e in entries {

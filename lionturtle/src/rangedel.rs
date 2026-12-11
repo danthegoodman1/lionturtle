@@ -37,6 +37,7 @@ pub struct RangeDelete {
 }
 
 impl RangeDelete {
+    #[cfg(test)]
     pub fn covers(&self, key: &[u8]) -> bool {
         &self.start[..] <= key && below(key, self.end.as_deref())
     }
@@ -292,7 +293,10 @@ impl RangeDeletes {
     /// The newest delete `view` sees that covers `key`; 0 for none.
     #[inline]
     pub fn covering(&self, key: &[u8], view: View) -> u64 {
-        match self.load() {
+        if self.is_empty() {
+            return 0;
+        }
+        match self.index.load().as_deref() {
             Some(i) => i.covering(key, view),
             None => 0,
         }
@@ -313,10 +317,6 @@ pub struct FrozenDeletes {
 impl FrozenDeletes {
     pub fn new(dels: Vec<RangeDelete>) -> Self {
         Self { run: Run::build(dels) }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.run.frags.is_empty()
     }
 
     /// The union of the deletes' ranges.

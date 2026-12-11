@@ -2,8 +2,8 @@
 //! the memtable copies the key and the value.
 //! Usage: mem_footprint <bbtree|skiplist|btree>
 
-use lionturtle::arena::ChunkPool;
-use lionturtle::memtable::{MemTableKind, new_memtable};
+use lionturtle::internal::arena::ChunkPool;
+use lionturtle::internal::memtable::{MemTableKind, new_memtable};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;

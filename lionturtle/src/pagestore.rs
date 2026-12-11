@@ -141,6 +141,10 @@ struct ClassAlloc {
     /// Free slots that still hold disk space, with their reach and the
     /// reclaim that freed each.
     unpunched: BTreeMap<u32, (u32, u64)>,
+    /// High-water allocated reach for live slots reused by a shorter blob
+    /// within [`REUSE_SLACK`], so reclaiming them still accounts for the
+    /// unpunched tail blocks until the slot is hole-punched.
+    live_reach: HashMap<u32, u32>,
 }
 
 pub struct PageStore {
@@ -300,6 +304,9 @@ impl PageStore {
             Some(entry) => {
                 a.free.remove(&entry);
                 a.unpunched.remove(&entry.1);
+                if entry.0 > need {
+                    a.live_reach.insert(entry.1, entry.0);
+                }
                 entry.1
             }
             None => {
@@ -307,7 +314,7 @@ impl PageStore {
                 a.next - 1
             }
         };
-        if std::env::var_os("TURTLEKV_DEBUG").is_some() {
+        if crate::debug_enabled() {
             eprintln!("alloc page {id} -> {class}:{slot}");
         }
         Ok(PagePtr { id, class, slot, len: len as u32, meta_off })
@@ -376,15 +383,30 @@ impl PageStore {
     /// Lets go of a slot one backup held, and queues it for release if the
     /// tree dropped its page meanwhile and no other backup holds it.
     pub fn unpin(&self, class: u8, slot: u32) {
-        let mut pins = self.pins.lock();
-        let Some(pin) = pins.get_mut(&(class, slot)) else { return };
-        pin.holders -= 1;
-        if pin.holders == 0 {
-            if let Some(ptr) = pins.remove(&(class, slot)).and_then(|pin| pin.freed) {
-                self.freed.lock().push(ptr);
-            }
-            self.pinned.store(pins.len(), SeqCst);
+        self.unpin_many(std::iter::once((class, slot)));
+    }
+
+    /// Lets go of every slot in `slots` under a single pin-table lock.
+    pub fn unpin_many(&self, slots: impl IntoIterator<Item = (u8, u32)>) {
+        let mut slots = slots.into_iter().peekable();
+        if slots.peek().is_none() {
+            return;
         }
+        let mut pins = self.pins.lock();
+        let mut released = Vec::new();
+        for key in slots {
+            let Some(pin) = pins.get_mut(&key) else { continue };
+            pin.holders -= 1;
+            if pin.holders == 0
+                && let Some(ptr) = pins.remove(&key).and_then(|pin| pin.freed)
+            {
+                released.push(ptr);
+            }
+        }
+        if !released.is_empty() {
+            self.freed.lock().extend(released);
+        }
+        self.pinned.store(pins.len(), SeqCst);
     }
 
     /// Reads `buf.len()` bytes at `offset` within the slot of `ptr`, past
@@ -392,7 +414,7 @@ impl PageStore {
     /// `buf`, and `offset`, must be multiples of [`DIRECT_ALIGN`]. A slot
     /// holds its image padded to that, so a read may run to the padded end.
     pub fn read_direct(&self, ptr: &PagePtr, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let (file, _) = self.direct_file(ptr.class)?;
+        let file = self.direct_file(ptr.class)?;
         file.read_exact_at(buf, ptr.offset() + offset)?;
         Ok(())
     }
@@ -405,7 +427,7 @@ impl PageStore {
     pub fn reclaim(&self) {
         let freed = std::mem::take(&mut *self.freed.lock());
         for ptr in &freed {
-            if let Ok((file, _)) = self.file(ptr.class) {
+            if let Ok(file) = self.file(ptr.class) {
                 file.drop_cache(ptr.offset(), slot_size(ptr.class));
             }
         }
@@ -414,11 +436,11 @@ impl PageStore {
         {
             let mut alloc = self.alloc.lock();
             for ptr in freed {
-                if std::env::var_os("TURTLEKV_DEBUG").is_some() {
+                if crate::debug_enabled() {
                     eprintln!("free page {} at {}:{}", ptr.id, ptr.class, ptr.slot);
                 }
                 let a = &mut alloc[ptr.class as usize];
-                let reach = blocks(ptr.len as u64);
+                let reach = a.live_reach.remove(&ptr.slot).unwrap_or(0).max(blocks(ptr.len as u64));
                 let inserted = a.free.insert((reach, ptr.slot));
                 debug_assert!(inserted, "double free of {ptr:?}");
                 a.unpunched.insert(ptr.slot, (reach, round));
@@ -455,7 +477,7 @@ impl PageStore {
             while runs.next_if(|&(c, s)| c == class && s == last + 1).is_some() {
                 last += 1;
             }
-            if let Ok((file, _)) = self.file(class) {
+            if let Ok(file) = self.file(class) {
                 let size = slot_size(class);
                 let _ = file.punch_hole(first as u64 * size, (last - first + 1) as u64 * size);
             }
@@ -466,45 +488,43 @@ impl PageStore {
         }
     }
 
-    /// Opens or creates the arena for `class`. Returns the file and whether it
-    /// was created, in which case the directory needs a sync before a
-    /// checkpoint may reference it.
-    fn file(&self, class: u8) -> Result<(&Arc<dyn File>, bool)> {
+    /// Opens or creates the arena for `class`. When created, marks `created`
+    /// so [`PageStore::sync_new`] syncs the directory before commit.
+    fn file(&self, class: u8) -> Result<&Arc<dyn File>> {
         let slot = &self.files[class as usize];
         if let Some(f) = slot.get() {
-            return Ok((f, false));
+            return Ok(f);
         }
         let _g = self.create.lock();
         if let Some(f) = slot.get() {
-            return Ok((f, false));
+            return Ok(f);
         }
         let f = self.storage.open(&arena_name(self.prefix, class), true)?;
         f.advise_random();
         self.created.store(true, Release);
-        Ok((slot.get_or_init(|| f), true))
+        Ok(slot.get_or_init(|| f))
     }
 
-    /// The arena for `class` opened for direct writes, and whether this
-    /// created the arena. The buffered handle is opened first, so syncing
-    /// the buffered handles covers direct writes too.
-    fn direct_file(&self, class: u8) -> Result<(&Arc<dyn File>, bool)> {
-        let (_, created) = self.file(class)?;
+    /// The arena for `class` opened for direct writes. The buffered handle is
+    /// opened first, so syncing the buffered handles covers direct writes too.
+    fn direct_file(&self, class: u8) -> Result<&Arc<dyn File>> {
+        self.file(class)?;
         let slot = &self.direct[class as usize];
         if let Some(f) = slot.get() {
-            return Ok((f, created));
+            return Ok(f);
         }
         let _g = self.create.lock();
         if let Some(f) = slot.get() {
-            return Ok((f, created));
+            return Ok(f);
         }
         let f = self.storage.open_direct(&arena_name(self.prefix, class), false)?;
-        Ok((slot.get_or_init(|| f), created))
+        Ok(slot.get_or_init(|| f))
     }
 
     /// Writes a page image to its slot, padded to [`DIRECT_ALIGN`], in direct
     /// writes of at most `piece` bytes, calling `pace` with each write's
-    /// length before it. Returns true if this created an arena file.
-    pub fn write(&self, ptr: &PagePtr, image: &[u8], piece: usize, pace: &dyn Fn(u64)) -> Result<bool> {
+    /// length before it.
+    pub fn write(&self, ptr: &PagePtr, image: &[u8], piece: usize, pace: &dyn Fn(u64)) -> Result<()> {
         debug_assert_eq!(image.len(), ptr.len as usize);
         let len = image.len().next_multiple_of(DIRECT_ALIGN);
         let mut buf = vec![0u8; len + DIRECT_ALIGN];
@@ -516,10 +536,10 @@ impl PageStore {
 
     /// Writes a page to its slot from `buf`, whose address and length are
     /// multiples of [`DIRECT_ALIGN`], as [`PageStore::write`] does.
-    pub fn write_aligned(&self, ptr: &PagePtr, buf: &[u8], piece: usize, pace: &dyn Fn(u64)) -> Result<bool> {
+    pub fn write_aligned(&self, ptr: &PagePtr, buf: &[u8], piece: usize, pace: &dyn Fn(u64)) -> Result<()> {
         debug_assert_eq!(buf.len(), (ptr.len as usize).next_multiple_of(DIRECT_ALIGN));
         debug_assert_eq!(buf.as_ptr().align_offset(DIRECT_ALIGN), 0);
-        let (file, created) = self.direct_file(ptr.class)?;
+        let file = self.direct_file(ptr.class)?;
         self.grow(ptr.class, &**file, ptr.offset() + buf.len() as u64)?;
         let piece = piece.min(buf.len()).max(DIRECT_ALIGN).next_multiple_of(DIRECT_ALIGN);
         for (i, part) in buf.chunks(piece).enumerate() {
@@ -527,7 +547,7 @@ impl PageStore {
             file.write_all_at(part, ptr.offset() + (i * piece) as u64)?;
         }
         self.unsynced.fetch_or(1 << ptr.class, Release);
-        Ok(created)
+        Ok(())
     }
 
     /// Extends the arena for `class` past `end`, by [`GROWTH`] at a time.
@@ -551,7 +571,7 @@ impl PageStore {
         if offset + len > ptr.len as u64 {
             return Err(corruption("read past end of page"));
         }
-        let (file, _) = self.file(ptr.class)?;
+        let file = self.file(ptr.class)?;
         let mut buf = vec![0u8; len as usize];
         file.read_exact_at(&mut buf, ptr.offset() + offset)?;
         Ok(Bytes::from(buf))
@@ -616,10 +636,6 @@ impl PageStore {
         }
         *failed = false;
         Ok(())
-    }
-
-    pub fn sync_dir(&self) -> Result<()> {
-        Ok(self.storage.sync_dir()?)
     }
 
     /// Slots in use per class, for leak checks.
@@ -921,6 +937,30 @@ mod tests {
         assert_eq!(store.pinned.load(SeqCst), 0);
     }
 
+    #[test]
+    fn unpin_many_releases_slots_in_one_batch() {
+        let store = PageStore::open(Arc::new(SimStorage::new(11, FaultConfig::default())), &[]).unwrap();
+        let ptrs: Vec<PagePtr> = (0..5).map(|id| store.allocate(id, 5000, 0).unwrap()).collect();
+        let slot = |p: &PagePtr| (p.class, p.slot);
+        // Two backups pin slots 0..3; backup 2 also pins slot 3.
+        store.pin(ptrs[0..3].iter().map(slot));
+        store.pin(ptrs[0..4].iter().map(slot));
+        // Free slots 0, 1, 3 while pinned.
+        store.free([ptrs[0], ptrs[1], ptrs[3]]);
+        store.reclaim();
+        assert_eq!(store.pinned.load(SeqCst), 4);
+        // First backup aborts: unpins 0..3. Only holders decrement; none hit 0 yet.
+        store.unpin_many(ptrs[0..3].iter().map(slot));
+        assert_eq!(store.pinned.load(SeqCst), 4);
+        // Second backup aborts: unpins 0..4 (plus an unpinned slot 4 to ensure harmless skip).
+        store.unpin_many(ptrs[0..5].iter().map(slot));
+        assert_eq!(store.pinned.load(SeqCst), 0);
+        store.reclaim();
+        // Freed slots 0, 1, 3 are now reusable; slot 2 (still live) stays allocated.
+        let alloc: BTreeSet<(u8, u32)> = store.allocated().into_iter().collect();
+        assert_eq!(alloc, [slot(&ptrs[2]), slot(&ptrs[4])].into_iter().collect());
+    }
+
     /// Marking writes both slots, so a reader that knows only the old magic
     /// finds no superblock, even after a crash between the two writes.
     #[test]
@@ -1087,6 +1127,46 @@ mod tests {
         // A blob as long as the kept slot's takes the one still free.
         let exact = write(7, 16);
         assert!(exact.slot != fits.slot && (exact.slot == slots[2].slot || exact.slot == slots[3].slot));
+    }
+
+    /// Reusing a blob slot for a shorter blob within REUSE_SLACK leaves the
+    /// tail blocks allocated on disk until the slot is punched, so freeing the
+    /// shorter blob must preserve the slot's high-water reach instead of
+    /// ratcheting it downward and under-counting `keep_free`.
+    #[test]
+    fn reused_shorter_blob_slot_preserves_high_water_reach() {
+        let disk: Arc<dyn Storage> = Arc::new(SimStorage::new(2, FaultConfig::default()));
+        let block = DIRECT_ALIGN as u64;
+        // Budget holds one 16-block slot, but NOT a 16-block slot plus a 14-block slot.
+        let store = PageStore::open_blobs(disk, &[], 29 * block).unwrap();
+        let write = |id, blocks: u64| {
+            let image = vec![id as u8; (blocks * block) as usize];
+            let ptr = store.allocate(id, image.len() as u64, 0).unwrap();
+            store.write(&ptr, &image, usize::MAX, &|_| {}).unwrap();
+            ptr
+        };
+        let b16 = write(1, 16);
+        store.free([b16]);
+        store.reclaim();
+        // A 15-block blob reuses the 16-block slot (within 1/8 slack), leaving
+        // the 16th block allocated on disk.
+        let b15 = write(2, 15);
+        assert_eq!(b15.slot, b16.slot);
+        store.free([b15]);
+        store.reclaim();
+        // A 14-block blob (slack = 1 -> max reach 15) must NOT ratchet the
+        // 16-block slot down further; it allocates a fresh slot.
+        let b14 = write(3, 14);
+        assert_ne!(b14.slot, b16.slot);
+        // Freeing b14 puts total unpunched reach at 16 + 14 = 30 blocks,
+        // exceeding the 29-block budget (would have been miscounted as 15 + 14
+        // = 29 without high-water tracking), so the older 16-block slot is
+        // punched after PUNCH_AFTER reclaims.
+        store.free([b14]);
+        for _ in 0..=PUNCH_AFTER {
+            store.reclaim();
+        }
+        assert!(store.read(&b16, 0, b16.len as u64).unwrap().iter().all(|&x| x == 0));
     }
 
     #[test]

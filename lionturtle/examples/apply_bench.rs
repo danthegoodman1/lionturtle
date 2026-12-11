@@ -5,10 +5,10 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use lionturtle::page::{EntryRef, PageBuilder};
+use lionturtle::internal::page::{EntryRef, PageBuilder};
+use lionturtle::internal::tree::io::{DataPage, PageIo};
+use lionturtle::internal::tree::{self, Ctx, TreeConfig};
 use lionturtle::storage::FsStorage;
-use lionturtle::tree::io::{DataPage, PageIo};
-use lionturtle::tree::{self, Ctx, TreeConfig};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Instant;
@@ -70,6 +70,5 @@ fn main() {
         written as f64 / user as f64,
         tree::stats(root.as_ref().unwrap())
     );
-    println!("apply profile (pending, insert, extract, leaf, reshape): {:?}", tree::profile::snapshot());
     let _ = std::fs::remove_dir_all(dir);
 }
