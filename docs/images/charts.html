@@ -113,7 +113,7 @@ html.capture[data-theme="dark"] { --bg: #0d1117; }
 
   <div class="card hero" id="ycsb">
     <div class="hero-head">
-      <h1>lionturtle loads <em>1.6×</em> as fast as RocksDB and leads every workload but scans</h1>
+      <h1>lionturtle loads <em>1.7×</em> as fast as RocksDB and leads every YCSB workload</h1>
       <div class="hero-meta">
         <span><b>YCSB</b> · 50M records of 128 bytes · LZ4 on every engine</span>
         <span>16 client threads · 4 GB memory cap · 1 GB block cache</span>
@@ -170,29 +170,29 @@ html.capture[data-theme="dark"] { --bg: #0d1117; }
 const D = {
   // BENCHMARKS.md, YCSB at 50M records with LZ4: thousand ops/s for lionturtle, RocksDB, fjall
   ycsb: [
-    ["Load", "inserts", 1680, 1053, 416],
-    ["Workload A", "50% read, 50% update", 1538, 1259, 557],
-    ["Workload B", "95% read, 5% update", 1558, 1419, 1130],
-    ["Workload C", "100% read", 1642, 1364, 1136],
-    ["Workload E", "95% scan, 5% insert", 228, 247, 49],
-    ["Workload F", "50% read, 50% read-modify-write", 988, 889, 588],
+    ["Load", "inserts", 1758, 1016, 401],
+    ["Workload A", "50% read, 50% update", 1485, 1225, 561],
+    ["Workload B", "95% read, 5% update", 1515, 1288, 1077],
+    ["Workload C", "100% read", 1545, 1330, 1120],
+    ["Workload E", "95% scan, 5% insert", 240, 223, 48],
+    ["Workload F", "50% read, 50% read-modify-write", 961, 858, 590],
   ],
   // BENCHMARKS.md, YCSB at 50M records with LZ4: [p99, p99.9] in µs for lionturtle, RocksDB, fjall
   latency: {
-    title: "Update and insert p99.9 stays within <em>58 µs</em>, <span class=\"nw\">5–33×</span> below RocksDB's",
+    title: "Update and insert p99.9 stays within <em>58 µs</em>, <span class=\"nw\">6–37×</span> below RocksDB's",
     reads: [
-      ["A", "reads", [120, 232], [111, 276], [120, 229]],
-      ["B", "reads", [102, 151], [109, 142], [126, 217]],
-      ["C", "reads", [101, 127], [109, 140], [125, 213]],
-      ["E", "scans", [290, 405], [320, 395], [6771, 7748]],
-      ["F", "reads", [110, 209], [112, 209], [129, 239]],
+      ["A", "reads", [125, 255], [113, 290], [121, 234]],
+      ["B", "reads", [103, 162], [111, 156], [128, 221]],
+      ["C", "reads", [102, 145], [110, 143], [127, 216]],
+      ["E", "scans", [287, 402], [331, 415], [6533, 7617]],
+      ["F", "reads", [112, 225], [113, 218], [130, 239]],
     ],
     writes: [
-      ["Load", "inserts", [24, 58], [26, 323], [296, 483]],
-      ["A", "updates", [6, 17], [21, 431], [230, 359]],
-      ["B", "updates", [4, 13], [13, 427], [22, 112]],
-      ["E", "inserts", [5, 15], [17, 134], [20, 32]],
-      ["F", "read-modify-writes", [112, 226], [121, 521], [170, 280]],
+      ["Load", "inserts", [22, 58], [27, 327], [288, 473]],
+      ["A", "updates", [5, 15], [20, 435], [221, 345]],
+      ["B", "updates", [4, 12], [13, 440], [21, 100]],
+      ["E", "inserts", [7, 15], [18, 129], [18, 29]],
+      ["F", "read-modify-writes", [114, 246], [122, 534], [168, 277]],
     ],
   },
   // BENCHMARKS.md, durable writes under load: latency in ms at each offered rate
@@ -219,7 +219,7 @@ const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls)
 
 (function ycsb() {
   const host = document.getElementById("ycsb-chart");
-  const MAX = 1800, ticks = [0, 500, 1000, 1500];
+  const MAX = 1900, ticks = [0, 500, 1000, 1500];
   const pos = v => (v / MAX) * 100;
   host.append(el("div", "colhead", "Workload"), el("div", "colhead", "Thousand ops/s"), el("div", "colhead r", "vs RocksDB"));
   for (const [name, sub, lt, rocks, fjall] of D.ycsb) {
