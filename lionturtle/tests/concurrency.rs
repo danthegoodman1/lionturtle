@@ -585,3 +585,62 @@ fn busy_writers(threads: u64, puts: u64) {
     drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Across rapid memtable rotations, `Snapshot::seq()` must never report a
+/// sequence number belonging to a newer memtable absent from the snapshot's
+/// loaded version.
+#[test]
+fn snapshot_seq_matches_visible_writes_across_rotations() {
+    let opts = Options {
+        tree: TreeConfig { leaf_size: 4 << 10, max_pivots: 8, min_pivots: 2, max_levels: 3, ..TreeConfig::default() },
+        checkpoint_distance: 2,
+        cache_bytes: 64 << 10,
+        wal_buffer_bytes: 4096,
+        max_frozen: 4,
+        background: true,
+        merge_threads: 2,
+        pace_checkpoints: false,
+        preallocate_log: false,
+        compression: lionturtle::Compression::None,
+        blob_threshold: usize::MAX,
+        ..Options::default()
+    };
+    let db = Arc::new(Db::open(Arc::new(SimStorage::new(91, FaultConfig::default())), opts).unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let (db, stop) = (db.clone(), stop.clone());
+        std::thread::spawn(move || {
+            for seq in 1u64..=10_000 {
+                let k = format!("k{seq:08}");
+                db.put(k.as_bytes(), b"v").unwrap();
+                if seq % 5 == 0 {
+                    db.freeze().unwrap();
+                }
+            }
+            stop.store(true, Ordering::SeqCst);
+        })
+    };
+    let readers: Vec<_> = (0..4)
+        .map(|_| {
+            let (db, stop) = (db.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let snap = db.snapshot();
+                    let s = snap.seq();
+                    if s > 0 {
+                        let k = format!("k{s:08}");
+                        assert_eq!(
+                            snap.get(k.as_bytes()).unwrap().as_deref(),
+                            Some(&b"v"[..]),
+                            "snapshot reported seq {s} but key {k} is missing"
+                        );
+                    }
+                }
+            })
+        })
+        .collect();
+    writer.join().unwrap();
+    for r in readers {
+        r.join().unwrap();
+    }
+}

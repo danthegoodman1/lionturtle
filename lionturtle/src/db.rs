@@ -366,11 +366,8 @@ impl Commits {
         state == ticket << 1 | 1 || state >> 1 > ticket
     }
 
-    /// A sequence number at or below which every batch has committed and
-    /// above which none had registered when this was called: a snapshot
-    /// holding every batch written before the call.
-    fn prefix(&self) -> u64 {
-        let upto = self.assigned.load(Acquire);
+    /// Waits until every batch ending at or below `upto` has committed.
+    fn wait_visible(&self, upto: u64) -> u64 {
         let mut spins = 0;
         while self.visible.load(Acquire) < upto {
             self.fold();
@@ -458,9 +455,11 @@ impl Mem {
         }
     }
 
-    /// Whether the memtable holds no write.
+    /// Whether no write has been assigned to this memtable yet. Checking
+    /// `bytes()` rather than the table also sees batches assigned under the
+    /// writer lock that are still syncing or inserting outside it.
     fn is_empty(&self) -> bool {
-        self.table.is_empty() && self.ranges.is_empty()
+        self.bytes() == 0
     }
 
     /// The newest value of the key hashing to `hash` that `view` sees.
@@ -992,7 +991,7 @@ impl Db {
         };
         let mut frozen = Vec::new();
         if !replayed.is_empty() {
-            replayed.counts.last_seq.store(last_seq, Relaxed);
+            replayed.counts.last_seq.store(last_seq, Release);
             let mem = Mem { id: max_id, ..replayed };
             frozen.push(Arc::new(mem));
         }
@@ -1642,7 +1641,7 @@ impl Inner {
             w.flush_claimed = len;
             flush = Some(w.wal.log());
         }
-        w.active.counts.last_seq.store(seq + r.ops - 1, Relaxed);
+        w.active.counts.last_seq.store(seq + r.ops - 1, Release);
         w.active.counts.bytes.fetch_add(r.entry_bytes, Relaxed);
         w.active.inflight.enter(r.shard);
         let ticket = w.next_ticket;
@@ -1815,7 +1814,7 @@ impl Inner {
             // Memtables run newest first, and each holds newer versions than
             // the next.
             let newer = move |seq, ticket| seq > covered && view(seq, ticket);
-            let Some(val) = mems().take_while(|m| m.counts.last_seq.load(Relaxed) > covered).find_map(|m| m.get(key, hash, &newer)) else {
+            let Some(val) = mems().take_while(|m| m.counts.last_seq.load(Acquire) > covered).find_map(|m| m.get(key, hash, &newer)) else {
                 return Ok(None);
             };
             match covering() {
@@ -2360,9 +2359,17 @@ pub struct Snapshot {
 impl Snapshot {
     fn new(inner: Arc<Inner>) -> Self {
         let version = inner.version.load_full();
-        // Taken after loading the version, so it covers every batch the
-        // version's tree holds.
-        let seq = inner.commits.prefix();
+        Self::from_version(inner, version)
+    }
+
+    fn from_version(inner: Arc<Inner>, version: Arc<Version>) -> Self {
+        // Read `assigned` before `version.active.counts.last_seq`, opposite
+        // `assign`'s Release stores, and clamp to `version`'s active memtable
+        // so a concurrent rotation cannot advance `seq` past the memtables
+        // this snapshot holds.
+        let assigned = inner.commits.assigned.load(Acquire);
+        let limit = version.active.counts.last_seq.load(Acquire);
+        let seq = inner.commits.wait_visible(assigned.min(limit));
         Self { inner, version, seq }
     }
 
@@ -2835,7 +2842,7 @@ fn enter_span(overlay: &Overlay, mems: &mut [MemSource], end: Option<&Bytes>, at
         m.end = fill_end.clone();
         m.hidden_below = seq;
         // A memtable whose versions all predate the delete shows none.
-        m.exhausted = m.mem.counts.last_seq.load(Relaxed) <= seq;
+        m.exhausted = m.mem.counts.last_seq.load(Acquire) <= seq;
     }
     (seq, until)
 }
@@ -2854,4 +2861,31 @@ fn consume_mem(mems: &mut [MemSource], tree: &mut TreeScan, io: &PageIo, w: usiz
     }
     mems[w].buf.pop_front();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::{FaultConfig, SimStorage};
+
+    /// A snapshot whose loaded `Version` predates a memtable rotation must
+    /// clamp `seq()` to that version's active memtable rather than reporting
+    /// writes only present in newer memtables.
+    #[test]
+    fn snapshot_seq_clamps_to_loaded_version() {
+        let disk = Arc::new(SimStorage::new(11, FaultConfig::default()));
+        let opts = Options { background: false, ..Options::default() };
+        let db = Db::open(disk, opts).unwrap();
+        db.put(b"k1", b"v1").unwrap();
+        let version = db.inner.version.load_full();
+
+        db.freeze().unwrap();
+        db.put(b"k2", b"v2").unwrap();
+        assert_eq!(db.last_seq(), 2);
+
+        let snap = Snapshot::from_version(db.inner.clone(), version);
+        assert_eq!(snap.seq(), 1);
+        assert_eq!(snap.get(b"k1").unwrap().as_deref(), Some(&b"v1"[..]));
+        assert_eq!(snap.get(b"k2").unwrap(), None);
+    }
 }

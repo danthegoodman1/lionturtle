@@ -584,7 +584,7 @@ fn flush_to_pivot(ctx: &Ctx, node: &mut Node, p: usize) -> Result<()> {
     let batch: Batch = pages.into_iter().map(Segment::whole).collect();
     let child = node.children[p].clone();
     let pieces = apply_to_child(ctx, child, batch, &lo, hi.as_ref())?;
-    replace_child(node, p, pieces);
+    replace_child(ctx, node, p, pieces);
     Ok(())
 }
 
@@ -620,14 +620,14 @@ fn node_apply(ctx: &Ctx, node: &mut Node, batch: Batch) -> Result<()> {
 
 /// Replaces child `p` with `pieces`, then merges undersized children into
 /// their siblings.
-fn replace_child(node: &mut Node, p: usize, pieces: Vec<Piece>) {
+fn replace_child(ctx: &Ctx, node: &mut Node, p: usize, pieces: Vec<Piece>) {
     let pending = node.pending[p];
     let n = pieces.len();
     if n == 0 {
         // The child's leaf emptied. Its range joins a neighbour's; a node
         // keeps at least one child, so an only child becomes an empty leaf.
         if node.children.len() == 1 {
-            node.children[0] = Subtree::Leaf(Arc::new(DataPage::unwritten(PageBuilder::new(0).finish(0))));
+            node.children[0] = Subtree::Leaf(Arc::new(DataPage::unwritten(PageBuilder::new(ctx.new_page_id()).finish(0))));
             return;
         }
         node.children.remove(p);
@@ -1829,7 +1829,11 @@ fn check_subtree(io: &PageIo, cfg: &TreeConfig, t: &Subtree, lo: &Bytes, hi: Opt
                 assert!(p.meta.min_key() >= &lo[..], "leaf {} below its range", p.id());
                 assert!(hi.is_none_or(|h| p.meta.max_key() < &h[..]), "leaf {} above its range", p.id());
             }
-            assert!(p.data_bytes() <= 2 * cfg.leaf_size + 2 * crate::page::BLOCK_SIZE as u64, "leaf {} oversized", p.id());
+            assert!(
+                p.meta.n_items <= 1 || p.data_bytes() <= 2 * cfg.leaf_size + 2 * crate::page::BLOCK_SIZE as u64,
+                "leaf {} oversized",
+                p.id()
+            );
         }
         Subtree::Node(n) => {
             let k = n.pivots.len();

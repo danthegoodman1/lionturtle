@@ -532,3 +532,161 @@ fn a_backup_needs_an_empty_destination_and_one_use() {
     assert!(invalid(backup.copy_to(Arc::new(disk(3)))));
     db.check_invariants().unwrap();
 }
+
+/// An in-flight synchronous write that has been assigned a sequence number on
+/// an otherwise empty active memtable (and is still blocked in WAL sync before
+/// inserting into the memtable) must be included in any `Db::backup` that
+/// reports its sequence number in `BackupInfo::seq`, and `Db::checkpoint` must
+/// wait for it too.
+#[test]
+fn backup_and_checkpoint_include_inflight_sync_write() {
+    use lionturtle::storage::File;
+    use std::io;
+    use std::sync::mpsc;
+
+    struct PauseGate {
+        armed: AtomicBool,
+        in_sync: parking_lot::Mutex<Option<mpsc::Sender<()>>>,
+        release: parking_lot::Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl PauseGate {
+        fn maybe_pause(&self, name: &str) {
+            if name.starts_with("wal-") && self.armed.swap(false, SeqCst) {
+                if let Some(tx) = self.in_sync.lock().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release.lock().take() {
+                    let _ = rx.recv();
+                }
+            }
+        }
+    }
+
+    struct PausedFile {
+        inner: Arc<dyn File>,
+        name: String,
+        gate: Arc<PauseGate>,
+    }
+
+    impl File for PausedFile {
+        fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+            self.inner.read_exact_at(buf, offset)
+        }
+        fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+            self.inner.write_all_at(buf, offset)
+        }
+        fn write_all_at_durable(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+            self.gate.maybe_pause(&self.name);
+            self.inner.write_all_at_durable(buf, offset)
+        }
+        fn sync_data(&self) -> io::Result<()> {
+            self.gate.maybe_pause(&self.name);
+            self.inner.sync_data()
+        }
+        fn len(&self) -> io::Result<u64> {
+            self.inner.len()
+        }
+    }
+
+    struct PausedStorage {
+        inner: SimStorage,
+        gate: Arc<PauseGate>,
+    }
+
+    impl Storage for PausedStorage {
+        fn open(&self, name: &str, create: bool) -> io::Result<Arc<dyn File>> {
+            Ok(Arc::new(PausedFile { inner: self.inner.open(name, create)?, name: name.to_string(), gate: self.gate.clone() }))
+        }
+        fn open_direct(&self, name: &str, create: bool) -> io::Result<Arc<dyn File>> {
+            Ok(Arc::new(PausedFile { inner: self.inner.open_direct(name, create)?, name: name.to_string(), gate: self.gate.clone() }))
+        }
+        fn remove(&self, name: &str) -> io::Result<()> {
+            self.inner.remove(name)
+        }
+        fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn list(&self) -> io::Result<Vec<String>> {
+            self.inner.list()
+        }
+        fn sync_dir(&self) -> io::Result<()> {
+            self.inner.sync_dir()
+        }
+    }
+
+    let gate = Arc::new(PauseGate {
+        armed: AtomicBool::new(false),
+        in_sync: parking_lot::Mutex::new(None),
+        release: parking_lot::Mutex::new(None),
+    });
+    let sim = disk(77);
+    let storage = Arc::new(PausedStorage { inner: sim.clone(), gate: gate.clone() });
+    let opts = Options { background: true, merge_threads: 1, pace_checkpoints: false, ..options() };
+    let db = Arc::new(Db::open(storage, opts.clone()).unwrap());
+
+    // Start with a clean checkpoint so active memtable is empty and frozen is empty.
+    db.put(b"k1", b"v1").unwrap();
+    db.checkpoint().unwrap();
+
+    // Arm the pause for the next WAL sync, then start a synchronous put on a
+    // fresh active memtable.
+    let (tx_in_sync, rx_in_sync) = mpsc::channel();
+    let (tx_release, rx_release) = mpsc::channel();
+    *gate.in_sync.lock() = Some(tx_in_sync);
+    *gate.release.lock() = Some(rx_release);
+    gate.armed.store(true, SeqCst);
+
+    let writer = {
+        let db = db.clone();
+        std::thread::spawn(move || db.write(&[lionturtle::WriteOp::put("k2", "v2")], true).unwrap())
+    };
+    rx_in_sync.recv().unwrap();
+
+    // While `k2` (seq 2) is assigned to the active memtable but not yet
+    // inserted into its table, start a backup on another thread, wait briefly,
+    // then unblock the writer's WAL sync.
+    let dest = disk(78);
+    let backup = {
+        let (db, dest) = (db.clone(), dest.clone());
+        std::thread::spawn(move || db.backup(unlimited()).unwrap().copy_to(Arc::new(dest)).unwrap())
+    };
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    tx_release.send(()).unwrap();
+    writer.join().unwrap();
+    let info = backup.join().unwrap();
+    assert!(info.seq >= 2);
+    let restored = open(&dest, &opts);
+    assert_eq!(restored.get(b"k1").unwrap().as_deref(), Some(&b"v1"[..]));
+    assert_eq!(restored.get(b"k2").unwrap().as_deref(), Some(&b"v2"[..]), "backup claimed seq {} without k2", info.seq);
+
+    // Same race with `Db::checkpoint`: it must wait for the in-flight sync
+    // write on an empty active memtable rather than returning early.
+    db.checkpoint().unwrap();
+    let (tx_in_sync, rx_in_sync) = mpsc::channel();
+    let (tx_release, rx_release) = mpsc::channel();
+    *gate.in_sync.lock() = Some(tx_in_sync);
+    *gate.release.lock() = Some(rx_release);
+    gate.armed.store(true, SeqCst);
+
+    let writer = {
+        let db = db.clone();
+        std::thread::spawn(move || db.write(&[lionturtle::WriteOp::put("k3", "v3")], true).unwrap())
+    };
+    rx_in_sync.recv().unwrap();
+
+    let cp_done = Arc::new(AtomicBool::new(false));
+    let checkpoint = {
+        let (db, cp_done) = (db.clone(), cp_done.clone());
+        std::thread::spawn(move || {
+            db.checkpoint().unwrap();
+            cp_done.store(true, SeqCst);
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(!cp_done.load(SeqCst), "checkpoint returned before in-flight sync write finished");
+    tx_release.send(()).unwrap();
+    writer.join().unwrap();
+    checkpoint.join().unwrap();
+    assert_eq!(db.get(b"k3").unwrap().as_deref(), Some(&b"v3"[..]));
+}
