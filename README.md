@@ -6,16 +6,16 @@
 
 lionturtle is an embedded key-value store in Rust for Linux and for macOS on Apple silicon. It is a modified version of [TurtleKV](https://github.com/mathworks/turtle_kv) ([paper](https://arxiv.org/abs/2509.10714)): it keeps TurtleKV's TurtleTree, paces its background I/O after [SILK](https://www.usenix.org/conference/atc19/presentation/balmau), and borrows group commit and log recycling from LSM stores such as RocksDB, to keep tail latency low and throughput high.
 
-The TurtleTree is a Bε-tree that merges each full memtable into the tree as one checkpoint, and its nodes buffer several checkpoints before data reaches the leaves. On YCSB, lionturtle's update and insert p99.9 runs 5–33× below RocksDB's, and its read tails stay short while every write is durable. It also writes fewer bytes than RocksDB and fjall, and outpaces both on every workload measured but one: scans at 50M records with LZ4, where RocksDB leads by 8%. [DESIGN.md](DESIGN.md#differences-from-the-c-turtlekv) lists where it departs from the C++ TurtleKV.
+The TurtleTree is a Bε-tree that merges each full memtable into the tree as one checkpoint, and its nodes buffer several checkpoints before data reaches the leaves. On YCSB, lionturtle's update and insert p99.9 runs 6–37× below RocksDB's, and its read tails stay short while every write is durable. It also writes fewer bytes than RocksDB and fjall, and outpaces both on every workload measured (by 1.08–1.73× against RocksDB at 50M records with LZ4). [DESIGN.md](DESIGN.md#differences-from-the-c-turtlekv) lists where it departs from the C++ TurtleKV.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/latency-dark.png">
-  <img src="docs/images/latency-light.png" alt="p99 to p99.9 latency for lionturtle, RocksDB and fjall on YCSB with 50M records of 128 bytes that compress by half, LZ4 on every engine and 16 client threads, on a log scale. Write p99.9: load 58 µs, 323 µs and 483 µs; A updates 17 µs, 431 µs and 359 µs; B updates 13 µs, 427 µs and 112 µs; E inserts 15 µs, 134 µs and 32 µs; F read-modify-writes 226 µs, 521 µs and 280 µs. Read p99.9: A 232 µs, 276 µs and 229 µs; B 151 µs, 142 µs and 217 µs; C 127 µs, 140 µs and 213 µs; E scans 405 µs, 395 µs and 7.7 ms; F 209 µs, 209 µs and 239 µs. lionturtle's update and insert p99.9 stays within 58 µs, 5 to 33 times below RocksDB's.">
+  <img src="docs/images/latency-light.png" alt="p99 to p99.9 latency for lionturtle, RocksDB and fjall on YCSB with 50M records of 128 bytes that compress by half, LZ4 on every engine and 16 client threads, on a log scale. Write p99.9: load 58 µs, 327 µs and 473 µs; A updates 15 µs, 435 µs and 345 µs; B updates 12 µs, 440 µs and 100 µs; E inserts 15 µs, 129 µs and 29 µs; F read-modify-writes 246 µs, 534 µs and 277 µs. Read p99.9: A 255 µs, 290 µs and 234 µs; B 162 µs, 156 µs and 221 µs; C 145 µs, 143 µs and 216 µs; E scans 402 µs, 415 µs and 7.6 ms; F 225 µs, 218 µs and 239 µs. lionturtle's update and insert p99.9 stays within 58 µs, 6 to 37 times below RocksDB's.">
 </picture>
 
 ## Features
 
-**Fewer bytes written.** A key overwritten within one checkpoint reaches disk once. Loading 50M records without compression wrote 5.9 bytes per user byte, against 7.7 for RocksDB and 8.9 for fjall.
+**Fewer bytes written.** A key overwritten within one checkpoint reaches disk once. Loading 50M records without compression wrote 5.8 bytes per user byte, against 7.7 for RocksDB and 8.6 for fjall.
 
 **Short tails with durable writes.** Checkpoints pace their I/O after the [SILK](https://www.usenix.org/conference/atc19/presentation/balmau) paper: each gets only the bandwidth it needs to finish before writers would wait on it. With every update durable at 150k ops/s, read p99 was 0.32 ms against 22 ms for RocksDB.
 
@@ -35,7 +35,7 @@ The TurtleTree is a Bε-tree that merges each full memtable into the tree as one
 
 **One knob trades memory for write cost.** Checkpoint distance χ sets the memtable size. A larger memtable absorbs more overwrites per checkpoint and writes fewer pages.
 
-**Compression that reads one page per miss.** By default, each block holds about as many entries as compress into one 4 KiB page with LZ4, so a read that misses the cache still reads one aligned page, and data that compresses too little to save pages is stored as it is. On values that compress by half, LZ4 cut a 50M-record load's page writes by 41% and raised throughput on every YCSB workload after the load by 18–37% ([results](BENCHMARKS.md#ycsb-at-50m-records)).
+**Compression that reads one page per miss.** By default, each block holds about as many entries as compress into one 4 KiB page with LZ4, so a read that misses the cache still reads one aligned page, and data that compresses too little to save pages is stored as it is. On values that compress by half, LZ4 cut a 50M-record load's page writes by 41% and raised throughput on every YCSB workload after the load by 14–37% ([results](BENCHMARKS.md#ycsb-at-50m-records)).
 
 **Checked by deterministic simulation.** Each VOPR seed runs a random store configuration through crashes, torn writes, read errors and bit flips on a simulated disk, and checks every answer and every recovery against a model. A failing seed replays exactly.
 
@@ -47,22 +47,22 @@ YCSB on 50M records of 128 bytes that compress by half, with LZ4 on every engine
 
 | Operation | lionturtle | RocksDB | fjall |
 |---|--:|--:|--:|
-| Load: inserts | 24 / 58 | 26 / 323 | 296 / 483 |
-| A: updates | 6 / 17 | 21 / 431 | 230 / 359 |
-| B: updates | 4 / 13 | 13 / 427 | 22 / 112 |
-| E: inserts | 5 / 15 | 17 / 134 | 20 / 32 |
-| F: read-modify-writes | 112 / 226 | 121 / 521 | 170 / 280 |
-| A: reads | 120 / 232 | 111 / 276 | 120 / 229 |
-| B: reads | 102 / 151 | 109 / 142 | 126 / 217 |
-| C: reads | 101 / 127 | 109 / 140 | 125 / 213 |
-| E: scans | 290 / 405 | 320 / 395 | 6,771 / 7,748 |
-| F: reads | 110 / 209 | 112 / 209 | 129 / 239 |
+| Load: inserts | 22 / 58 | 27 / 327 | 288 / 473 |
+| A: updates | 5 / 15 | 20 / 435 | 221 / 345 |
+| B: updates | 4 / 12 | 13 / 440 | 21 / 100 |
+| E: inserts | 7 / 15 | 18 / 129 | 18 / 29 |
+| F: read-modify-writes | 114 / 246 | 122 / 534 | 168 / 277 |
+| A: reads | 125 / 255 | 113 / 290 | 121 / 234 |
+| B: reads | 103 / 162 | 111 / 156 | 128 / 221 |
+| C: reads | 102 / 145 | 110 / 143 | 127 / 216 |
+| E: scans | 287 / 402 | 331 / 415 | 6,533 / 7,617 |
+| F: reads | 112 / 225 | 113 / 218 | 130 / 239 |
 
-Throughput in the same runs: lionturtle led RocksDB by 1.10–1.60× on the load and on A, B, C and F, and trailed it by 8% on E's scans. Without compression it led on every workload, by 1.12–1.49×:
+Throughput in the same runs: lionturtle led RocksDB by 1.08–1.73× on every workload, including scans. Without compression it led on every workload by 1.18–1.63×:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/ycsb-dark.png">
-  <img src="docs/images/ycsb-light.png" alt="YCSB on 50M records of 128 bytes that compress by half, with LZ4 on every engine and 16 client threads, in thousand operations per second for lionturtle, RocksDB and fjall: load 1,680, 1,053 and 416; workload A 1,538, 1,259 and 557; B 1,558, 1,419 and 1,130; C 1,642, 1,364 and 1,136; E 228, 247 and 49; F 988, 889 and 588. lionturtle runs 0.92 to 1.60 times RocksDB's rate.">
+  <img src="docs/images/ycsb-light.png" alt="YCSB on 50M records of 128 bytes that compress by half, with LZ4 on every engine and 16 client threads, in thousand operations per second for lionturtle, RocksDB and fjall: load 1,758, 1,016 and 401; workload A 1,485, 1,225 and 561; B 1,515, 1,288 and 1,077; C 1,545, 1,330 and 1,120; E 240, 223 and 48; F 961, 858 and 590. lionturtle runs 1.08 to 1.73 times RocksDB's rate.">
 </picture>
 
 Durable writes: workload A on 20M records of 1 KB, with 128 client threads under a 3 GB memory cap, and every update durable before it returns. Each engine ran five minutes at each fixed rate. As the rate rises, RocksDB's deferred compaction pushes its p99 to 22 ms and its p99.9 to 46 ms, while lionturtle's p99 stays under 0.4 ms and its p99.9 under 3.5 ms:
@@ -100,10 +100,10 @@ lionturtle ran 1.2–3.9× RocksDB's rate on every workload. With A at a fixed r
 
 - **Memory.** RSS runs about twice RocksDB's: 2.5 GB against 1.3 GB under 128 durable writers.
 - **Writes at full load.** When merging falls behind, writers wait. In closed loop, the slowest durable update took 0.78 s against RocksDB's 116 ms, though update p99.9 was 4.7 ms against 15 ms.
-- **Scans.** A scan merges every buffer level on its path, so its median runs above RocksDB's. At 50M records with LZ4 it was 37 µs against 27, and RocksDB ran workload E 8% faster. At 400M it was 58 µs against 49, though lionturtle ran E 11% faster with a p99.9 of 514 µs against 755.
+- **Scans on larger trees.** A scan merges every buffer level on its path. At 50M records with LZ4, lionturtle now leads RocksDB by 8% with a median of 32 µs against 34; at 400M records (measured on v0.5.3 before the tournament-tree merger), its median was 58 µs against 49 while running E 11% faster with a p99.9 of 514 µs against 755.
 - **Many narrow range deletes.** Until its checkpoint, each range delete adds to the reads that cross it. With 100,000 one-key range deletes waiting in memtables, a 50-entry scan took 13 µs on average against 4 µs, with p99 at 83 µs against 5, and a get 1.6 µs against 0.8. Point deletes of as many keys cost reads nothing extra and went 25 times faster, so a range delete pays off when it covers many keys.
 - **Blob write tails in closed loop.** A writer writes its blob to the drive, and waits when a checkpoint's syncs have the drive flush its cache. Loading 64 KiB values flat out, insert p99.9 was 17 ms against 4 ms for RocksDB with BlobDB, whose writers copy into memory, though lionturtle loaded 2.4 times as fast with a lower median and maximum. At equal load its tails were the lower ones. On 1 MiB values under the memory cap, one run of A in two paused for 0.7 s, which put its update p99.9 at 246 ms against 112.
-- **Read p99 under writes.** At 50M records with LZ4, read p99 on workload A was 120 µs against RocksDB's 111, though p99.9 was 232 µs against 276.
+- **Read p99 under writes.** At 50M records with LZ4, read p99 on workload A was 125 µs against RocksDB's 113, though p99.9 was 255 µs against 290.
 
 ## Quick start
 
