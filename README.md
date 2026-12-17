@@ -38,11 +38,11 @@ On an EC2 i7ie.6xlarge with 64 writers, throughput depends on whether the log is
 
 | Durable updates | Updates/s | p50 | p99 | p99.9 | Bytes written per user byte |
 |---|--:|--:|--:|--:|--:|
-| Fresh log | 643,300 | 81 µs | 281 µs | 420 µs | 3.65 |
-| Preallocated log | 391,200 | 154 µs | 291 µs | 441 µs | 4.80 |
-| After checkpoint | 413,200 | 152 µs | 276 µs | 423 µs | 2.69 |
+| Fresh log | 167,200 | 373 µs | 480 µs | 593 µs | 2.23 |
+| Preallocated log | 385,400 | 156 µs | 293 µs | 452 µs | 4.81 |
+| After checkpoint | 403,900 | 156 µs | 274 µs | 374 µs | 2.69 |
 
-The [synchronous write tests](BENCHMARKS.md#synchronous-writes) measure how much extra disk traffic log growth costs, including at a fixed rate. These measurements are from Linux. On macOS, lionturtle buffers file I/O and uses `F_FULLFSYNC` for durable writes.
+The [synchronous write tests](BENCHMARKS.md#synchronous-writes) also cover fixed arrival rates and the cost of rewriting partially filled blocks. These measurements are from Linux. On macOS, lionturtle buffers file I/O and uses `F_FULLFSYNC` for durable writes.
 
 ## Quick start
 

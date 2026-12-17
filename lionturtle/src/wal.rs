@@ -49,7 +49,6 @@ use bytes::Bytes;
 use parking_lot::{Mutex, lock_api::ArcMutexGuard};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
 
 const HEADER_LEN: usize = 8;
 const KIND_PUT: u8 = 0;
@@ -383,7 +382,6 @@ pub struct Log {
     synced: AtomicU64,
     /// Whether a leader is writing and fsyncing.
     syncing: AtomicBool,
-    group: SyncGroup,
     /// A failed write leaves a gap no fsync can fill, and after a failed
     /// fsync, a later one can succeed without the data being durable, so
     /// after either, no sync of this segment succeeds.
@@ -395,60 +393,6 @@ pub struct Log {
     unsettled: Mutex<Option<Settle>>,
     /// Whether the file may take writes: nothing is left to settle.
     settled: AtomicBool,
-}
-
-/// On a slow drive, starting the next sync as soon as one writer wakes
-/// tends to split a busy group in two. Other writers waking from the
-/// same sync miss the next one and have to wait for a second round.
-///
-/// If the previous sync had waiters but nobody joined in its last
-/// millisecond, give those writers a short window to rejoin. The window
-/// starts when that sync finishes, so a writer arriving after a lull
-/// skips it. Relaxed timestamps only guide batching. The durable offset
-/// still decides when a writer may return.
-struct SyncGroup {
-    origin: Instant,
-    last_waiter: AtomicU64,
-    until: AtomicU64,
-}
-
-impl SyncGroup {
-    const QUIET_US: u64 = 1_000;
-    const WINDOW_US: u64 = 150;
-
-    fn new() -> Self {
-        Self { origin: Instant::now(), last_waiter: AtomicU64::new(0), until: AtomicU64::new(0) }
-    }
-
-    fn micros(&self) -> u64 {
-        // Reserve zero for a sync that had no waiters.
-        self.origin.elapsed().as_micros() as u64 + 1
-    }
-
-    fn join(&self) {
-        self.last_waiter.store(self.micros(), Ordering::Relaxed);
-    }
-
-    fn begin(&self) {
-        self.last_waiter.store(0, Ordering::Relaxed);
-        let until = self.until.load(Ordering::Relaxed);
-        if until != 0 {
-            let remaining = until.saturating_sub(self.micros());
-            if remaining > 0 {
-                std::thread::sleep(Duration::from_micros(remaining));
-            }
-        }
-    }
-
-    fn finish(&self) {
-        let last = self.last_waiter.load(Ordering::Relaxed);
-        let until = if last == 0 { 0 } else { Self::deadline(last, self.micros()) };
-        self.until.store(until, Ordering::Relaxed);
-    }
-
-    fn deadline(last: u64, now: u64) -> u64 {
-        if now.saturating_sub(last) >= Self::QUIET_US { now + Self::WINDOW_US } else { 0 }
-    }
 }
 
 struct Pending {
@@ -486,8 +430,6 @@ struct Block([u8; DIRECT_ALIGN]);
 struct Staging {
     /// File offset of the first block not yet completely written.
     base: u64,
-    /// File length, including any zero fill and a recycled segment's old tail.
-    allocated: u64,
     /// The bytes written so far of the block at `base`.
     tail: Vec<u8>,
     blocks: Vec<Block>,
@@ -497,8 +439,6 @@ struct Staging {
 }
 
 impl Staging {
-    const SYNC_GROWTH: usize = 128 << 10;
-
     /// Writes `data`, which continues the tail, as whole blocks from `base`,
     /// zero-filling the last, and keeps the new partial block as the tail.
     /// With `durable`, the write is durable when this returns.
@@ -507,14 +447,7 @@ impl Staging {
             return Err(std::io::Error::other("an earlier log write failed").into());
         }
         let len = self.tail.len() + data.len();
-        // Extending a log can cost an extra journal flush. Once the first
-        // write has established the file, grow it in 128 KiB steps on small
-        // durable writes. The padding is part of the very same write and
-        // never counts toward the log offset or the next partial block.
-        let mut nblocks = len.div_ceil(DIRECT_ALIGN);
-        if durable && len <= Self::SYNC_GROWTH / 2 && self.allocated != 0 && self.base + len as u64 > self.allocated {
-            nblocks = Self::SYNC_GROWTH / DIRECT_ALIGN;
-        }
+        let nblocks = len.div_ceil(DIRECT_ALIGN);
         if self.blocks.len() < nblocks {
             self.blocks.resize(nblocks, Block([0; DIRECT_ALIGN]));
         }
@@ -529,7 +462,6 @@ impl Staging {
             self.failed = true;
             return Err(e.into());
         }
-        self.allocated = self.allocated.max(self.base + bytes.len() as u64);
         let full = len / DIRECT_ALIGN * DIRECT_ALIGN;
         self.tail.clear();
         self.tail.extend_from_slice(&bytes[full..len]);
@@ -644,12 +576,10 @@ impl Log {
                 // A leader that finished meanwhile may have covered `end`.
                 let mut err = None;
                 if self.synced.load(Ordering::Acquire) < end {
-                    self.group.begin();
                     match self.write_and_sync() {
                         // Everything appended before the call is written by
                         // now, unless an earlier write failed.
                         Ok(target) if target >= end => {
-                            self.group.finish();
                             self.synced.fetch_max(target, Ordering::Release);
                         }
                         Ok(_) => {
@@ -670,7 +600,6 @@ impl Log {
                 }
                 continue;
             }
-            self.group.join();
             // Sleep until the running fsync ends. The check runs under the
             // parking lot's own lock, after which the leader's `unpark_all`
             // cannot be missed.
@@ -819,14 +748,12 @@ impl WalWriter {
         pre_sync: Option<PreSync>,
         settle: Option<Settle>,
     ) -> Result<Self> {
-        let (file, allocated) = match reuse {
+        let file = match reuse {
             Some(old) => {
                 storage.rename(&old, &segment_name(id))?;
-                let file = storage.open_direct(&segment_name(id), false)?;
-                let len = file.len()?;
-                (file, len)
+                storage.open_direct(&segment_name(id), false)?
             }
-            None => (storage.open_direct(&segment_name(id), true)?, 0),
+            None => storage.open_direct(&segment_name(id), true)?,
         };
         let Buffers { mut pending, spare, mut tail, blocks } = buffers;
         pending.reserve(1 << 20);
@@ -834,11 +761,10 @@ impl WalWriter {
         let log = Arc::new(Log {
             file,
             pending: Mutex::new(Pending { buf: pending, offset: 0, spare }),
-            io: Arc::new(Mutex::new(Staging { base: 0, allocated, tail, blocks, failed: false })),
+            io: Arc::new(Mutex::new(Staging { base: 0, tail, blocks, failed: false })),
             completed: AtomicU64::new(0),
             synced: AtomicU64::new(0),
             syncing: AtomicBool::new(false),
-            group: SyncGroup::new(),
             failed: AtomicBool::new(false),
             pre_sync,
             unsettled: Mutex::new(settle),
@@ -1054,53 +980,6 @@ mod tests {
         let log = WalWriter::create(&disk, 1, None, Buffers::default()).unwrap().log();
         assert_ne!(log.sync_key(), std::ptr::from_ref(&log.pending) as usize);
         assert_ne!(log.sync_key(), std::ptr::from_ref(&log.unsettled) as usize);
-    }
-
-    #[test]
-    fn only_a_slow_sync_with_early_waiters_opens_a_window() {
-        let group = SyncGroup::new();
-        assert_eq!(SyncGroup::deadline(100, 125), 0);
-        assert_eq!(SyncGroup::deadline(1_980, 2_000), 0);
-        let until = SyncGroup::deadline(100, 2_000);
-        assert_eq!(until, 2_000 + SyncGroup::WINDOW_US);
-        // A solo sync closes the previous window.
-        group.until.store(until, Ordering::Relaxed);
-        group.finish();
-        assert_eq!(group.until.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn durable_growth_preserves_record_offsets_and_replay() {
-        let disk = SimStorage::new(7, FaultConfig { crash_keep_sector: 0.0, ..Default::default() });
-        let mut w = WalWriter::create(&disk, 1, None, Buffers::default()).unwrap();
-        let file = disk.open(&segment_name(1), false).unwrap();
-        let mut end = 0;
-        // Cross the first block and the end of the zero fill, leaving
-        // a partial block that the following write must continue.
-        for seq in 1..=40 {
-            let ops = [WriteOp::put("k", vec![seq as u8; 3_900])];
-            end += encoded_len(&ops) as u64;
-            w.append(seq, &ops);
-            w.sync().unwrap();
-            assert_eq!(w.len(), end);
-            assert_eq!(w.log.synced.load(Ordering::Acquire), end);
-            match seq {
-                1 => assert_eq!(file.len().unwrap(), DIRECT_ALIGN as u64),
-                2 | 3 => assert_eq!(file.len().unwrap(), Staging::SYNC_GROWTH as u64),
-                _ => {}
-            }
-        }
-        w.append(41, &[WriteOp::put("k", "unsynced")]);
-        w.flush().unwrap();
-        disk.crash();
-        let mut seen = 0;
-        let result = replay(&disk, 1, 0, |seq, op| {
-            seen += 1;
-            assert_eq!(seq, seen);
-            assert_eq!(op, WriteOp::put("k", vec![seq as u8; 3_900]));
-        })
-        .unwrap();
-        assert_eq!((seen, result.last_seq, result.end), (40, 40, End::Torn));
     }
 
     #[test]
