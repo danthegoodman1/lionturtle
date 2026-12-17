@@ -107,6 +107,8 @@ lionturtle ran 1.2–3.9× RocksDB's rate on every workload. With A at a fixed r
 
 ## Quick start
 
+`db.write(&ops, true)` waits for durability before returning, including when `ops` holds a single put. `db.put`, the delete helpers and `db.write(&ops, false)` buffer their writes. Use `db.sync()` to make all completed writes durable together.
+
 ```rust
 use std::sync::Arc;
 use lionturtle::storage::FsStorage;

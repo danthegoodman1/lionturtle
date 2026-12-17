@@ -274,24 +274,11 @@ bench/steady-writes.sh /mnt/slow/data
 
 ## Buffered writes under contention
 
-With 64 writers on 24 cores, a thread holding a memtable node's latch can lose its CPU while other threads spin waiting for it. In a CPU profile of a 3M-record load on tmpfs at `d5e3ae0`, 78% of samples were in that wait. With `bbtree` 0.1.7, a waiter yields after a short spin.
+Each writer encodes its WAL record before it enters the queue. One writer assigns sequence numbers and appends the queued records. The writers then insert into the memtable concurrently. When there are more writers than cores, a thread spinning on a busy memtable node can keep its owner from running. The B+-tree yields after a short spin.
 
-In a separate NVMe comparison, upgrading only `bbtree` from 0.1.5 to 0.1.7 took 64-writer inserts from 686 thousand to 2.02 million/s (2.95×). Median latency barely changed (7.63 to 7.64 µs) and p99 fell from 3.02 ms to 326 µs. At 16 writers throughput rose from 2.68 to 2.70 million/s.
+The commit ring holds 2,048 batches (256 KiB per open store). A writer doing a log flush holds its ticket through the I/O. Later writers can still commit independently until they fill the ring.
 
-The full change also puts the writer mutex on a separate cache line from the fields it protects, shortens the spin before parking, and takes the log buffer lock once per append. The commit ring grows from 1,024 to 2,048 slots so a writer flushing the log can hold its ticket longer before other writers run out of slots. This costs 128 KiB per open store.
-
-The table compares `d5e3ae0` with the full change on Linux, a Core Ultra 9 285 with 24 cores, ext4 on NVMe and no memory cap. Each run loads 3M records, finishes the load's checkpoints outside the timer, then runs 3M scrambled-Zipfian updates. Each number is the median of three runs, with build order rotated. Throughput is in millions of operations per second and latency in µs.
-
-| Writers | Phase | Million ops/s | Speedup | p50 | p99 | p99.9 |
-|---:|---|---:|---:|---:|---:|---:|
-| 16 | Insert | 2.85 → 4.49 | 1.58× | 4.54 → 2.77 | 12.19 → 7.71 | 305 → 29 |
-| 16 | Update | 2.94 → 4.37 | 1.49× | 4.52 → 2.71 | 11.67 → 7.19 | 164 → 21 |
-| 64 | Insert | 0.71 → 3.84 | 5.44× | 7.52 → 4.30 | 3,066 → 132 | 9,019 → 944 |
-| 64 | Update | 2.27 → 4.08 | 1.80× | 7.79 → 7.10 | 227 → 90 | 889 → 685 |
-
-The largest gain came with more writers than cores. The 64-writer insert runs varied from 0.61 to 0.72 million/s before and 1.25 to 3.86 million/s after. Their slowest individual insert rose from 91 to 134 ms. These runs measure buffered writes, with a 1 MiB log buffer and no per-write sync. With `--sync 1`, two short runs of 8,192 updates each showed little change in throughput at either thread count.
-
-At a fixed rate of 1M buffered updates/s on tmpfs, 16 writers ran 3M updates after 8 threads loaded 1.5M records. Counting from each update's scheduled start, p99 fell from 8.68 to 8.46 µs and p99.9 from 2.12 to 1.57 ms (medians of three runs).
+These runs use a 1 MiB log buffer. See [Synchronous writes](#synchronous-writes) for measurements with each write durable before it returns.
 
 ```console
 cargo build --locked --release -p kvbench --bin kvbench
@@ -307,7 +294,11 @@ done
 
 ## Synchronous writes
 
-`write(.., true)` returns once its batch is durable. Synchronous writers share syncs: one writer at a time writes every buffered record in one direct write and makes it durable, and the others return when a sync covers them. When every earlier log write is already durable, that write is one `pwritev2` with `RWF_DSYNC`; otherwise it is a write and an fsync. The log bypasses the page cache and writes over retired segments, so a sync has no dirty pages to write back and no file size to journal. A new store has no retired segment until its first checkpoint, so its first segments append, unless `preallocate_log` writes them ahead as zeros.
+`write(.., true)` returns once its batch is durable. One writer takes the pending records and syncs them as a group. On Linux, when every earlier write is already durable, this takes a single direct `pwritev2` with `RWF_DSYNC`. Otherwise a write and an fsync cover the earlier data too. Each waiting writer checks that the durable offset covers its own record.
+
+When writers arrive together and at least 1 ms passes between the last waiter and sync completion, the next group can collect writes for 150 µs from that completion. A lone writer or a fast sync leaves no such window.
+
+Extending a log can cost a filesystem journal flush. When a durable write of up to 64 KiB including the partial block extends a nonempty file, it also zero-fills ahead to make that write 128 KiB. Only record bytes advance the log. This trades extra disk traffic for fewer extensions. The store overwrites existing space first in recycled or preallocated segments.
 
 Thousand durable updates per second, from `bench/sync.sh` (3M records, 128 MiB memtables, background work finished first), median of three runs. The EC2 rows ran lionturtle 0.6.0:
 
@@ -588,7 +579,7 @@ fjall trails here by more than its own benchmarks suggest, because these runs us
 `kvbench` drives every engine with the same keys, values, operation mix, operation counts and client threads.
 
 - Each run is one process in one memory cgroup, with page cache counted against the cap.
-- No engine compresses data unless `--compression lz4` turns on LZ4 for all of them, and no engine fsyncs per write. RocksDB buffers its log manually, fjall persists its journal manually, and lionturtle buffers up to 1 MiB of log. `--sync 1` makes every write in the timed phases durable before it returns; `bench/sync.sh` runs that comparison.
+- By default the embedded engines buffer their writes and leave compression off. `--compression lz4` enables LZ4. `--sync-load 1` makes each initial insert durable before it returns. `--sync 1` does the same for writes in later phases. Use both for durability throughout. The `sync` field in each JSON row reports the requested mode for that phase. `bench/sync.sh` buffers the initial load and times durable updates after the load settles.
 - RocksDB runs on jemalloc, its production allocator. lionturtle and fjall run on mimalloc.
 - kvbench turns off transparent huge pages for its process. mimalloc asks for them on its arenas, and under a memory cap they leave less of it for page cache: on C at 50M records with LZ4 under a 4 GB cap, lionturtle kept 1.2 GB of page cache with them and 2.3 GB without, and ran 37% faster without. Between two runs of `bench/compression.sh`, turning them off raised lionturtle's throughput after the load by 13–33% with LZ4 and 4–19% without, and moved RocksDB's by at most 7%. Reads during sustained writes, Clock speed and the workstation rows of Synchronous writes ran with them on; every other section ran with them off.
 - lionturtle's Bloom filters use 12 bits per key against RocksDB's 10. The extra memory counts against its cap.
