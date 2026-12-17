@@ -32,15 +32,20 @@ The TurtleTree is a Bε-tree that merges each full memtable into the tree as one
 
 ## Performance
 
-**Every write in these benchmarks waits for durability.** For lionturtle, kvbench calls `Db::write` with `sync = true` for both inserts and updates. A group of writers can share one sync. [BENCHMARKS.md](BENCHMARKS.md) gives the full results, machine settings and commands.
+**Fsync** means that each write waits for durability before returning. **Buffered** writes can return before they are durable. The paired runs use the same mode for the load and the updates. These measurements used an EC2 i7ie.6xlarge with 24 vCPUs and one NVMe instance-store drive. [BENCHMARKS.md](BENCHMARKS.md) gives the full results, machine settings and commands.
 
-On an EC2 i7ie.6xlarge with 64 writers, throughput depends on whether the log is growing or reusing space. The short run inserts 131,072 records and updates as many in the first segment. The longer run inserts 3M records, completes a checkpoint and then runs 3M updates. These are medians of three runs with 128-byte records and LZ4.
+### Log growth and reuse
 
-| Durable updates | Updates/s | p50 | p99 | p99.9 | Bytes written per user byte |
-|---|--:|--:|--:|--:|--:|
-| Fresh log | 167,200 | 373 µs | 480 µs | 593 µs | 2.23 |
-| Preallocated log | 385,400 | 156 µs | 293 µs | 452 µs | 4.81 |
-| After checkpoint | 403,900 | 156 µs | 274 µs | 374 µs | 2.69 |
+With 64 writers, throughput depends on whether the log is growing or reusing space. The short run inserts 131,072 records and updates as many in the first segment. The longer run inserts 3M records, completes a checkpoint and then runs 3M updates. These are medians of three runs per mode with 128-byte records and LZ4.
+
+| Updates, 64 writers | Mode | Updates/s | p50 | p99 | p99.9 | Bytes written per user byte |
+|---|---|--:|--:|--:|--:|--:|
+| Fresh log | fsync | 168,100 | 371 µs | 478 µs | 574 µs | 2.23 |
+|  | Buffered | 1,539,000 | 12 µs | 201 µs | 439 µs | 1.25 |
+| Preallocated log | fsync | 378,800 | 159 µs | 288 µs | 459 µs | 4.81 |
+|  | Buffered | 1,527,400 | 15 µs | 199 µs | 552 µs | 3.63 |
+| After checkpoint | fsync | 400,900 | 157 µs | 277 µs | 380 µs | 2.70 |
+|  | Buffered | 1,720,100 | 21 µs | 207 µs | 563 µs | 1.50 |
 
 The [synchronous write tests](BENCHMARKS.md#synchronous-writes) also cover fixed arrival rates and the cost of rewriting partially filled blocks. These measurements are from Linux. On macOS, lionturtle buffers file I/O and uses `F_FULLFSYNC` for durable writes.
 
@@ -156,7 +161,7 @@ Under a memory cap that includes page cache, transparent huge pages in the heap 
 ## Documentation
 
 - [BACKUPS.md](BACKUPS.md): how to back up a live store, restore it and verify a backup, and what a backup costs the store while it runs.
-- [BENCHMARKS.md](BENCHMARKS.md) covers synchronous write throughput, latency and the commands to reproduce the measurements.
+- [BENCHMARKS.md](BENCHMARKS.md) covers throughput, latency and write amplification with synchronous and buffered writes.
 - [DESIGN.md](DESIGN.md): the write path, the TurtleTree, reads and visibility; durability guarantees; how lionturtle differs from the C++ TurtleKV; and what the tests check.
 - [RELEASING.md](RELEASING.md): how merges to `main` become crates.io releases.
 

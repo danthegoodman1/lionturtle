@@ -349,10 +349,9 @@ struct CommitSlot {
     last: AtomicU64,
 }
 
-/// A writer flushing the log holds its ticket through the I/O. Later
-/// batches can commit independently but their slots stay occupied until
-/// it finishes. At 4M writes/s, 2048 slots cover about half a millisecond.
-const COMMIT_RING: u64 = 2048;
+/// Batches that may be in flight at once. Each writer thread has at most
+/// one, and a turn at the writer lock registers at most [`TURN_LIMIT`].
+const COMMIT_RING: u64 = 1024;
 
 /// Brief spin iterations before parking on `Commits` progress.
 const COMMIT_SPINS: u32 = 32;
@@ -530,10 +529,9 @@ impl Mem {
 
     /// Adds a version of each of `ops`, at sequence numbers counting up
     /// from `seq`, a group at a time so the table can look a group's keys
-    /// up together. A single op needs no scratch array, and a batch
-    /// holding a range delete goes one op at a time.
+    /// up together. A batch holding a range delete goes one op at a time.
     fn insert_all<O: Op>(&self, ops: &[O], mut seq: u64, ticket: u64, ranges: bool) {
-        if ranges || ops.len() == 1 {
+        if ranges {
             for (i, op) in ops.iter().enumerate() {
                 self.insert_op(op.op(), seq + i as u64, ticket);
             }
@@ -668,9 +666,6 @@ impl Drop for LiveVersion {
     }
 }
 
-// Writers waiting to take a turn poll the mutex while its holder modifies
-// these fields. Keep the mutex word off the lines its holder writes.
-#[repr(align(128))]
 struct Writer {
     wal: WalWriter,
     /// Log bytes some writer has been told to flush; see [`Inner::assign`].
@@ -721,9 +716,8 @@ struct Assigned {
 /// their tickets while its own batch waits to commit, so it must leave the
 /// commit ring room for them.
 const TURN_LIMIT: usize = COMMIT_RING as usize / 2;
-/// Spin through a short turn, then give the CPU back to the writers
-/// serving the queue or finishing their inserts.
-const REQUEST_SPINS: u32 = 128;
+/// Spins before a waiting writer parks.
+const REQUEST_SPINS: u32 = 200;
 /// How long a parked writer sleeps before checking whether it should take
 /// the writer lock itself. Releasing the lock wakes the writer next in line
 /// (see [`WriterGuard`]), so this is a backstop: a short one would have
@@ -932,7 +926,7 @@ struct Inner {
     /// own, as [`Commits`] does: Rust orders these fields as it likes, and
     /// when the writer lock came to share a line with the commit counters, a
     /// load of 10M inserts by 16 writers lost 9% of its throughput.
-    writer: Mutex<Writer>,
+    writer: CachePadded<Mutex<Writer>>,
     queue: CachePadded<AtomicPtr<Request>>,
     /// Paired with `signal`: wakes the checkpointer when a memtable freezes
     /// and blocked writers when a checkpoint commits.
@@ -1154,7 +1148,7 @@ impl Db {
             version: ArcSwap::from_pointee(version),
             live_versions,
             version_lock: Mutex::new(()),
-            writer: Mutex::new(Writer {
+            writer: CachePadded(Mutex::new(Writer {
                 wal,
                 flush_claimed: 0,
                 carried: VecDeque::new(),
@@ -1163,7 +1157,7 @@ impl Db {
                 active,
                 user_bytes: 0,
                 wal_bytes: 0,
-            }),
+            })),
             queue: CachePadded(AtomicPtr::new(std::ptr::null_mut())),
             signal_lock: Mutex::new(()),
             signal: Condvar::new(),
@@ -1792,12 +1786,13 @@ impl Inner {
         let body = unsafe { &*r.body };
         let seq = w.next_seq;
         w.next_seq += r.ops;
-        let len = w.wal.append_body(body, seq);
+        w.wal.append_body(body, seq);
         w.user_bytes += r.user_bytes;
         w.wal_bytes += body.record_len() as u64;
         // A synchronous batch syncs after the lock is released, sharing a
         // write and fsync with batches that arrive meanwhile. Otherwise one
         // batch per `wal_buffer_bytes` of log flushes it.
+        let len = w.wal.len();
         let mut sync_to = None;
         let mut flush = None;
         if r.sync {
@@ -1807,8 +1802,7 @@ impl Inner {
             flush = Some(w.wal.log());
         }
         w.active.counts.last_seq.store(seq + r.ops - 1, Release);
-        // Only the holder of the writer lock adds bytes to an active memtable.
-        w.active.counts.bytes.store(w.active.bytes() + r.entry_bytes, Relaxed);
+        w.active.counts.bytes.fetch_add(r.entry_bytes, Relaxed);
         w.active.inflight.enter(r.shard);
         let ticket = w.next_ticket;
         w.next_ticket += 1;

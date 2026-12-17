@@ -543,10 +543,10 @@ fn busy_writers_keep_committing() {
     busy_writers(16, 40_000);
 }
 
-/// Start more writers than a single turn can serve. Going beyond the
-/// entire commit ring would exceed the thread limit on macOS runners.
+/// More writer threads than the commit ring has slots: a turn that served
+/// every queued request would wait on its own batch to free a slot.
 #[test]
-fn more_writers_than_fit_in_one_turn() {
+fn more_writers_than_commit_slots() {
     busy_writers(1_500, 100);
 }
 
