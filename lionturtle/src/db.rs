@@ -394,6 +394,12 @@ impl Commits {
         self.fold();
     }
 
+    // A parking key must be distinct from the address of fold_lock,
+    // even if the compiler places that mutex first in Commits.
+    fn wait_key(&self) -> usize {
+        std::ptr::from_ref(&self.waiters) as usize
+    }
+
     /// Advances `visible` over the committed batches at the front.
     fn fold(&self) {
         let mut advanced = false;
@@ -423,7 +429,7 @@ impl Commits {
         }
         if advanced && self.waiters.load(SeqCst) > 0 {
             // SAFETY: no callback panics or calls into parking_lot.
-            unsafe { parking_lot_core::unpark_all(self as *const Commits as usize, parking_lot_core::DEFAULT_UNPARK_TOKEN) };
+            unsafe { parking_lot_core::unpark_all(self.wait_key(), parking_lot_core::DEFAULT_UNPARK_TOKEN) };
         }
     }
 
@@ -460,7 +466,7 @@ impl Commits {
                 return;
             }
         }
-        let key = self as *const Commits as usize;
+        let key = self.wait_key();
         self.waiters.fetch_add(1, SeqCst);
         while !done() {
             // Fold outside `validate` (which runs under parking_lot's lock).
