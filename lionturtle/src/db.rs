@@ -349,9 +349,10 @@ struct CommitSlot {
     last: AtomicU64,
 }
 
-/// Batches that may be in flight at once. Each writer thread has at most
-/// one, and a turn at the writer lock registers at most [`TURN_LIMIT`].
-const COMMIT_RING: u64 = 1024;
+/// A writer flushing the log holds its ticket through the I/O. Later
+/// batches can commit independently but their slots stay occupied until
+/// it finishes. At 4M writes/s, 2048 slots cover about half a millisecond.
+const COMMIT_RING: u64 = 2048;
 
 /// Brief spin iterations before parking on `Commits` progress.
 const COMMIT_SPINS: u32 = 32;
@@ -523,9 +524,10 @@ impl Mem {
 
     /// Adds a version of each of `ops`, at sequence numbers counting up
     /// from `seq`, a group at a time so the table can look a group's keys
-    /// up together. A batch holding a range delete goes one op at a time.
+    /// up together. A single op needs no scratch array, and a batch
+    /// holding a range delete goes one op at a time.
     fn insert_all<O: Op>(&self, ops: &[O], mut seq: u64, ticket: u64, ranges: bool) {
-        if ranges {
+        if ranges || ops.len() == 1 {
             for (i, op) in ops.iter().enumerate() {
                 self.insert_op(op.op(), seq + i as u64, ticket);
             }
@@ -660,6 +662,9 @@ impl Drop for LiveVersion {
     }
 }
 
+// Writers waiting to take a turn poll the mutex while its holder modifies
+// these fields. Keep the mutex word off the lines its holder writes.
+#[repr(align(128))]
 struct Writer {
     wal: WalWriter,
     /// Log bytes some writer has been told to flush; see [`Inner::assign`].
@@ -710,8 +715,9 @@ struct Assigned {
 /// their tickets while its own batch waits to commit, so it must leave the
 /// commit ring room for them.
 const TURN_LIMIT: usize = COMMIT_RING as usize / 2;
-/// Spins before a waiting writer parks.
-const REQUEST_SPINS: u32 = 200;
+/// Spin through a short turn, then give the CPU back to the writers
+/// serving the queue or finishing their inserts.
+const REQUEST_SPINS: u32 = 128;
 /// How long a parked writer sleeps before checking whether it should take
 /// the writer lock itself. Releasing the lock wakes the writer next in line
 /// (see [`WriterGuard`]), so this is a backstop: a short one would have
@@ -920,7 +926,7 @@ struct Inner {
     /// own, as [`Commits`] does: Rust orders these fields as it likes, and
     /// when the writer lock came to share a line with the commit counters, a
     /// load of 10M inserts by 16 writers lost 9% of its throughput.
-    writer: CachePadded<Mutex<Writer>>,
+    writer: Mutex<Writer>,
     queue: CachePadded<AtomicPtr<Request>>,
     /// Paired with `signal`: wakes the checkpointer when a memtable freezes
     /// and blocked writers when a checkpoint commits.
@@ -1142,7 +1148,7 @@ impl Db {
             version: ArcSwap::from_pointee(version),
             live_versions,
             version_lock: Mutex::new(()),
-            writer: CachePadded(Mutex::new(Writer {
+            writer: Mutex::new(Writer {
                 wal,
                 flush_claimed: 0,
                 carried: VecDeque::new(),
@@ -1151,7 +1157,7 @@ impl Db {
                 active,
                 user_bytes: 0,
                 wal_bytes: 0,
-            })),
+            }),
             queue: CachePadded(AtomicPtr::new(std::ptr::null_mut())),
             signal_lock: Mutex::new(()),
             signal: Condvar::new(),
@@ -1686,7 +1692,7 @@ impl Inner {
                 SERVED.with_borrow_mut(|served| {
                     let mut w = WriterGuard { inner: self, w: Some(w) };
                     served.clear();
-                    self.serve(&mut w, served);
+                    self.serve(&mut w, &request.done, served);
                     // Releasing the lock wakes a writer to take the next turn.
                     drop(w);
                     Self::wake(served);
@@ -1726,7 +1732,13 @@ impl Inner {
     /// served, sits in the memtable a rotation may have to wait to
     /// checkpoint. A request needing a rotation after that waits for the next
     /// turn.
-    fn serve(&self, w: &mut Writer, served: &mut Vec<usize>) {
+    fn serve(&self, w: &mut Writer, own_done: &AtomicBool, served: &mut Vec<usize>) {
+        // Another turn may have served us between checking `done` and
+        // acquiring the lock. Commit our ticket first. A new turn could
+        // otherwise wait for that very ticket to free a commit slot.
+        if own_done.load(Relaxed) {
+            return;
+        }
         let mut p = self.queue.swap(std::ptr::null_mut(), Acquire);
         // The queue runs newest first: its requests join the carried ones
         // in that order, then turn around in place.
@@ -1774,13 +1786,12 @@ impl Inner {
         let body = unsafe { &*r.body };
         let seq = w.next_seq;
         w.next_seq += r.ops;
-        w.wal.append_body(body, seq);
+        let len = w.wal.append_body(body, seq);
         w.user_bytes += r.user_bytes;
         w.wal_bytes += body.record_len() as u64;
         // A synchronous batch syncs after the lock is released, sharing a
         // write and fsync with batches that arrive meanwhile. Otherwise one
         // batch per `wal_buffer_bytes` of log flushes it.
-        let len = w.wal.len();
         let mut sync_to = None;
         let mut flush = None;
         if r.sync {
@@ -1790,7 +1801,8 @@ impl Inner {
             flush = Some(w.wal.log());
         }
         w.active.counts.last_seq.store(seq + r.ops - 1, Release);
-        w.active.counts.bytes.fetch_add(r.entry_bytes, Relaxed);
+        // Only the holder of the writer lock adds bytes to an active memtable.
+        w.active.counts.bytes.store(w.active.bytes() + r.entry_bytes, Relaxed);
         w.active.inflight.enter(r.shard);
         let ticket = w.next_ticket;
         w.next_ticket += 1;
@@ -3032,6 +3044,29 @@ fn consume_mem(mems: &mut [MemSource], tree: &mut TreeScan, io: &PageIo, w: usiz
 mod tests {
     use super::*;
     use crate::sim::{FaultConfig, SimStorage};
+
+    #[test]
+    fn a_served_writer_leaves_the_next_turn_to_another_writer() {
+        let disk = Arc::new(SimStorage::new(13, FaultConfig::default()));
+        let db = Db::open(disk, Options { background: false, ..Options::default() }).unwrap();
+        std::thread::scope(|scope| {
+            let mut w = db.inner.lock_writer();
+            let next = scope.spawn(|| db.put(b"next", b"value"));
+            while db.inner.queue.load(Acquire).is_null() {
+                std::thread::yield_now();
+            }
+
+            // Simulate a writer that saw its request pending but was served
+            // before it acquired the lock. It must leave the queue alone
+            // even if more requests have arrived in the meantime.
+            let mut served = Vec::new();
+            db.inner.serve(&mut w, &AtomicBool::new(true), &mut served);
+            drop(w);
+            next.join().unwrap().unwrap();
+            assert!(served.is_empty());
+        });
+        assert_eq!(db.get(b"next").unwrap().as_deref(), Some(&b"value"[..]));
+    }
 
     /// A snapshot whose loaded `Version` predates a memtable rotation must
     /// clamp `seq()` to that version's active memtable rather than reporting

@@ -547,7 +547,7 @@ fn busy_writers_keep_committing() {
 /// every queued request would wait on its own batch to free a slot.
 #[test]
 fn more_writers_than_commit_slots() {
-    busy_writers(1_500, 100);
+    busy_writers(2_100, 100);
 }
 
 fn busy_writers(threads: u64, puts: u64) {

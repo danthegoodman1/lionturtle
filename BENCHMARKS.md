@@ -9,6 +9,7 @@ Each section names its machine and setup. [How the benchmarks run](#how-the-benc
 - [Where lionturtle wins and where it pays](#where-lionturtle-wins-and-where-it-pays)
 - [Durable writes under load](#durable-writes-under-load)
 - [Reads during sustained writes](#reads-during-sustained-writes)
+- [Buffered writes under contention](#buffered-writes-under-contention)
 - [Synchronous writes](#synchronous-writes)
 - [Clock speed](#clock-speed)
 - [Compression](#compression)
@@ -269,6 +270,39 @@ Unpaced, a checkpoint writes whole pages and reads ahead on 8 merge threads, and
 cargo build --release -p kvbench --features rocksdb
 sudo bench/slow-drive.sh /mnt/slow
 bench/steady-writes.sh /mnt/slow/data
+```
+
+## Buffered writes under contention
+
+With 64 writers on 24 cores, a thread holding a memtable node's latch can lose its CPU while other threads spin waiting for it. In a CPU profile of a 3M-record load on tmpfs at `d5e3ae0`, 78% of samples were in that wait. With `bbtree` 0.1.7, a waiter yields after a short spin.
+
+In a separate NVMe comparison, upgrading only `bbtree` from 0.1.5 to 0.1.7 took 64-writer inserts from 686 thousand to 2.02 million/s (2.95×). Median latency barely changed (7.63 to 7.64 µs) and p99 fell from 3.02 ms to 326 µs. At 16 writers throughput rose from 2.68 to 2.70 million/s.
+
+The full change also puts the writer mutex on a separate cache line from the fields it protects, shortens the spin before parking, and takes the log buffer lock once per append. The commit ring grows from 1,024 to 2,048 slots so a writer flushing the log can hold its ticket longer before other writers run out of slots. This costs 128 KiB per open store.
+
+The table compares `d5e3ae0` with the full change on Linux, a Core Ultra 9 285 with 24 cores, ext4 on NVMe and no memory cap. Each run loads 3M records, finishes the load's checkpoints outside the timer, then runs 3M scrambled-Zipfian updates. Each number is the median of three runs, with build order rotated. Throughput is in millions of operations per second and latency in µs.
+
+| Writers | Phase | Million ops/s | Speedup | p50 | p99 | p99.9 |
+|---:|---|---:|---:|---:|---:|---:|
+| 16 | Insert | 2.85 → 4.49 | 1.58× | 4.54 → 2.77 | 12.19 → 7.71 | 305 → 29 |
+| 16 | Update | 2.94 → 4.37 | 1.49× | 4.52 → 2.71 | 11.67 → 7.19 | 164 → 21 |
+| 64 | Insert | 0.71 → 3.84 | 5.44× | 7.52 → 4.30 | 3,066 → 132 | 9,019 → 944 |
+| 64 | Update | 2.27 → 4.08 | 1.80× | 7.79 → 7.10 | 227 → 90 | 889 → 685 |
+
+The largest gain came with more writers than cores. The 64-writer insert runs varied from 0.61 to 0.72 million/s before and 1.25 to 3.86 million/s after. Their slowest individual insert rose from 91 to 134 ms. These runs measure buffered writes, with a 1 MiB log buffer and no per-write sync. With `--sync 1`, two short runs of 8,192 updates each showed little change in throughput at either thread count.
+
+At a fixed rate of 1M buffered updates/s on tmpfs, 16 writers ran 3M updates after 8 threads loaded 1.5M records. Counting from each update's scheduled start, p99 fell from 8.68 to 8.46 µs and p99.9 from 2.12 to 1.57 ms (medians of three runs).
+
+```console
+cargo build --locked --release -p kvbench --bin kvbench
+for threads in 16 64; do
+  ./target/release/kvbench --dir "$(mktemp -d /var/tmp/lionturtle.XXXXXXXX)" \
+    --threads "$threads" --records 3000000 --ops 3000000 --phases load,w \
+    --compression lz4 --compression-ratio 0.5 --settle 1
+done
+./target/release/kvbench --dir "$(mktemp -d /tmp/lionturtle.XXXXXXXX)" \
+  --threads 16 --load-threads 8 --records 1500000 --ops 3000000 --rate 1000000 \
+  --phases load,w --compression lz4 --compression-ratio 0.5 --settle 1
 ```
 
 ## Synchronous writes
