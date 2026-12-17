@@ -3052,6 +3052,48 @@ mod tests {
     use crate::sim::{FaultConfig, SimStorage};
 
     #[test]
+    fn a_turn_leaves_room_in_the_commit_ring() {
+        let disk = Arc::new(SimStorage::new(14, FaultConfig::default()));
+        let db = Db::open(disk, Options { background: false, ..Options::default() }).unwrap();
+        let mem = db.inner.version.load().active.clone();
+        let ops = [WriteOp::put("k", "v")];
+        let mut body = wal::Body::default();
+        body.encode(&ops, &[]);
+        // Queue all the batches before the first turn, without needing
+        // thousands of OS threads to arrive at the same time.
+        let requests: Vec<_> = (0..COMMIT_RING)
+            .map(|_| Request {
+                body: &body,
+                ops: 1,
+                entry_bytes: op_entry_bytes(ops[0].op()),
+                user_bytes: 2,
+                sync: false,
+                shard: 0,
+                next: AtomicPtr::new(std::ptr::null_mut()),
+                out: UnsafeCell::new(None),
+                done: AtomicBool::new(false),
+            })
+            .collect();
+        for request in &requests {
+            db.inner.enqueue(request);
+        }
+        db.inner.await_request(&requests[0]);
+        for (i, request) in requests.iter().enumerate() {
+            assert_eq!(request.done.load(Acquire), i < TURN_LIMIT);
+        }
+        db.inner.await_request(requests.last().unwrap());
+        for request in requests {
+            let a = request.out.into_inner().unwrap().unwrap();
+            mem.insert_all(&ops, a.seq, a.ticket, false);
+            db.inner.commits.commit(a.ticket);
+            mem.inflight.exit(request.shard);
+        }
+        // Wrap around to the first slot.
+        db.put(b"k", b"next").unwrap();
+        assert_eq!(db.last_seq(), COMMIT_RING + 1);
+    }
+
+    #[test]
     fn a_served_writer_leaves_the_next_turn_to_another_writer() {
         let disk = Arc::new(SimStorage::new(13, FaultConfig::default()));
         let db = Db::open(disk, Options { background: false, ..Options::default() }).unwrap();
