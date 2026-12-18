@@ -27,9 +27,6 @@ use std::time::{Duration, Instant};
 struct Chunk {
     ptr: NonNull<u8>,
     len: usize,
-    /// Whether anything may have written to it since it was mapped as
-    /// zeros.
-    dirty: bool,
 }
 
 // SAFETY: a chunk owns its mapping, which any thread may use or unmap.
@@ -63,7 +60,7 @@ impl Chunk {
                 libc::munmap(end as *mut libc::c_void, mapped_end - end);
             }
         }
-        Some(Self { ptr: NonNull::new(start as *mut u8)?, len, dirty: false })
+        Some(Self { ptr: NonNull::new(start as *mut u8)?, len })
     }
 
     fn end(&self) -> *mut u8 {
@@ -138,11 +135,7 @@ impl ChunkPool {
     }
 
     fn give(&self, chunks: Vec<Chunk>) {
-        let returned = chunks.into_iter().map(|mut chunk| {
-            chunk.dirty = true;
-            chunk
-        });
-        self.idle.lock().chunks.extend(returned);
+        self.idle.lock().chunks.extend(chunks);
     }
 
     /// A block of `len` zeroed bytes from one of the pool's chunks, which
@@ -153,10 +146,10 @@ impl ChunkPool {
             return None;
         }
         let chunk = self.take()?;
-        if chunk.dirty {
-            // SAFETY: the chunk spans at least `len` bytes.
-            unsafe { chunk.ptr.as_ptr().write_bytes(0, len) };
-        }
+        // Touch even a new mapping here. Otherwise the first writers to
+        // the Bloom filter fault its pages in concurrently.
+        // SAFETY: the chunk spans at least `len` bytes.
+        unsafe { chunk.ptr.as_ptr().write_bytes(0, len) };
         Some(Zeroed { chunk: Some(chunk), pool: self.clone() })
     }
 

@@ -468,7 +468,7 @@ fn atomic_range_deletes_btree() {
 /// Many writers queue for the writer lock at once, so each turn serves many
 /// requests, while another thread keeps taking the lock for `sync` and
 /// `last_seq`, which serve no requests. Small memtables rotate every few
-/// hundred batches, and the run spans hundreds of commit rings. Every batch
+/// hundred batches, and the commit ring wraps many times. Every batch
 /// must get its own sequence numbers and land, and a reopen must recover all
 /// of them.
 #[test]
@@ -543,10 +543,10 @@ fn busy_writers_keep_committing() {
     busy_writers(16, 40_000);
 }
 
-/// More writer threads than the commit ring has slots: a turn that served
-/// every queued request would wait on its own batch to free a slot.
+/// Start more writers than a single turn can serve. Going beyond the
+/// entire commit ring would exceed the thread limit on macOS runners.
 #[test]
-fn more_writers_than_commit_slots() {
+fn more_writers_than_fit_in_one_turn() {
     busy_writers(1_500, 100);
 }
 

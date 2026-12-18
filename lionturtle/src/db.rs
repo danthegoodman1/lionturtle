@@ -328,8 +328,9 @@ impl Inflight {
 struct Commits {
     /// Every batch ending at or below this sequence number has committed.
     visible: AtomicU64,
-    /// The last sequence number of the newest registered batch.
-    assigned: AtomicU64,
+    /// Only the writer holding the lock advances this sequence number.
+    /// Keep it off the line other threads update as they commit.
+    assigned: CachePadded<AtomicU64>,
     /// Each in-flight batch, by ticket modulo the ring size.
     slots: Box<[CommitSlot]>,
     /// The oldest ticket not yet folded into `visible`.
@@ -340,7 +341,8 @@ struct Commits {
     waiters: AtomicUsize,
 }
 
-#[repr(align(128))]
+// One 64-byte line per ticket keeps the 2,048 slots within 128 KiB.
+#[repr(align(64))]
 #[derive(Default)]
 struct CommitSlot {
     /// `ticket << 1`, plus one once the batch commits.
@@ -351,7 +353,7 @@ struct CommitSlot {
 
 /// Batches that may be in flight at once. Each writer thread has at most
 /// one, and a turn at the writer lock registers at most [`TURN_LIMIT`].
-const COMMIT_RING: u64 = 1024;
+const COMMIT_RING: u64 = 2048;
 
 /// Brief spin iterations before parking on `Commits` progress.
 const COMMIT_SPINS: u32 = 32;
@@ -361,7 +363,7 @@ impl Commits {
     fn new(visible: u64) -> Self {
         Self {
             visible: AtomicU64::new(visible),
-            assigned: AtomicU64::new(visible),
+            assigned: CachePadded(AtomicU64::new(visible)),
             slots: (0..COMMIT_RING).map(|_| CommitSlot::default()).collect(),
             folded: AtomicU64::new(1),
             fold_lock: Mutex::new(()),
@@ -666,6 +668,9 @@ impl Drop for LiveVersion {
     }
 }
 
+// While one writer modifies these fields, other writers poll the mutex.
+// Keep the data and the mutex word on separate cache lines.
+#[repr(align(128))]
 struct Writer {
     wal: WalWriter,
     /// Log bytes some writer has been told to flush; see [`Inner::assign`].
@@ -716,8 +721,9 @@ struct Assigned {
 /// their tickets while its own batch waits to commit, so it must leave the
 /// commit ring room for them.
 const TURN_LIMIT: usize = COMMIT_RING as usize / 2;
-/// Spins before a waiting writer parks.
+/// Spin limits before a waiting writer parks. See [`Inner::await_request`].
 const REQUEST_SPINS: u32 = 200;
+const SHORT_REQUEST_SPINS: u32 = 128;
 /// How long a parked writer sleeps before checking whether it should take
 /// the writer lock itself. Releasing the lock wakes the writer next in line
 /// (see [`WriterGuard`]), so this is a backstop: a short one would have
@@ -926,7 +932,7 @@ struct Inner {
     /// own, as [`Commits`] does: Rust orders these fields as it likes, and
     /// when the writer lock came to share a line with the commit counters, a
     /// load of 10M inserts by 16 writers lost 9% of its throughput.
-    writer: CachePadded<Mutex<Writer>>,
+    writer: Mutex<Writer>,
     queue: CachePadded<AtomicPtr<Request>>,
     /// Paired with `signal`: wakes the checkpointer when a memtable freezes
     /// and blocked writers when a checkpoint commits.
@@ -1148,7 +1154,7 @@ impl Db {
             version: ArcSwap::from_pointee(version),
             live_versions,
             version_lock: Mutex::new(()),
-            writer: CachePadded(Mutex::new(Writer {
+            writer: Mutex::new(Writer {
                 wal,
                 flush_claimed: 0,
                 carried: VecDeque::new(),
@@ -1157,7 +1163,7 @@ impl Db {
                 active,
                 user_bytes: 0,
                 wal_bytes: 0,
-            })),
+            }),
             queue: CachePadded(AtomicPtr::new(std::ptr::null_mut())),
             signal_lock: Mutex::new(()),
             signal: Condvar::new(),
@@ -1678,9 +1684,18 @@ impl Inner {
     /// Returns once `request` is served: by this thread, if it takes the
     /// writer lock, or by whichever writer holds it.
     fn await_request(&self, request: &Request) {
-        let mut spins = 0;
+        // Use the shorter limit after a quick request. If the thread used
+        // that many spins, give its next request the full budget. This is
+        // only a hint, shared by all databases the thread writes to.
+        thread_local! {
+            static SPIN_LIMIT: std::cell::Cell<u32> = const { std::cell::Cell::new(REQUEST_SPINS) };
+        }
+        let limit = SPIN_LIMIT.get();
+        let mut spins = 0u32;
         loop {
             if request.done.load(Acquire) {
+                let next = if spins >= SHORT_REQUEST_SPINS { REQUEST_SPINS } else { SHORT_REQUEST_SPINS };
+                SPIN_LIMIT.set(next);
                 return;
             }
             if let Some(w) = self.writer.try_lock() {
@@ -1699,7 +1714,7 @@ impl Inner {
                 });
                 continue;
             }
-            if spins < REQUEST_SPINS {
+            if spins < limit {
                 spins += 1;
                 std::hint::spin_loop();
                 continue;
@@ -1786,13 +1801,12 @@ impl Inner {
         let body = unsafe { &*r.body };
         let seq = w.next_seq;
         w.next_seq += r.ops;
-        w.wal.append_body(body, seq);
+        let len = w.wal.append_body(body, seq);
         w.user_bytes += r.user_bytes;
         w.wal_bytes += body.record_len() as u64;
         // A synchronous batch syncs after the lock is released, sharing a
         // write and fsync with batches that arrive meanwhile. Otherwise one
         // batch per `wal_buffer_bytes` of log flushes it.
-        let len = w.wal.len();
         let mut sync_to = None;
         let mut flush = None;
         if r.sync {
@@ -3049,6 +3063,7 @@ mod tests {
     fn a_turn_leaves_room_in_the_commit_ring() {
         let disk = Arc::new(SimStorage::new(14, FaultConfig::default()));
         let db = Db::open(disk, Options { background: false, ..Options::default() }).unwrap();
+        assert_eq!(std::mem::size_of_val(&*db.inner.commits.slots), 128 * 1024);
         let mem = db.inner.version.load().active.clone();
         let ops = [WriteOp::put("k", "v")];
         let mut body = wal::Body::default();

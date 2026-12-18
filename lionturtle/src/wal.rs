@@ -785,9 +785,11 @@ impl WalWriter {
         encode(&mut self.log.pending.lock().buf, first_seq, ops);
     }
 
-    /// Appends a record encoded ahead of time.
-    pub fn append_body(&mut self, body: &Body, first_seq: u64) {
-        body.append_to(&mut self.log.pending.lock().buf, first_seq);
+    /// Appends a record encoded ahead of time and returns its end offset.
+    pub fn append_body(&mut self, body: &Body, first_seq: u64) -> u64 {
+        let mut p = self.log.pending.lock();
+        body.append_to(&mut p.buf, first_seq);
+        p.offset + p.buf.len() as u64
     }
 
     /// Total bytes appended, written or not.
@@ -1008,6 +1010,24 @@ mod tests {
         let mut seen = Vec::new();
         replay(&disk, 1, 0, |seq, _| seen.push(seq)).unwrap();
         assert_eq!(seen, [1, 2, 3]);
+    }
+
+    #[test]
+    fn append_reports_the_record_end_across_flushes() {
+        let disk = SimStorage::new(5, FaultConfig::default());
+        let mut w = WalWriter::create(&disk, 1, None, Buffers::default()).unwrap();
+        let mut body = Body::default();
+        let mut end = 0;
+        for seq in 1..=4 {
+            let ops = [WriteOp::put("k", vec![1; seq as usize * 1000])];
+            body.encode(&ops, &[]);
+            end += encoded_len(&ops) as u64;
+            assert_eq!(w.append_body(&body, seq), end);
+            if seq == 2 {
+                w.flush().unwrap();
+            }
+        }
+        assert_eq!(w.len(), end);
     }
 
     #[test]
