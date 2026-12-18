@@ -113,10 +113,10 @@ html.capture[data-theme="dark"] { --bg: #0d1117; }
 
   <div class="card hero" id="ycsb">
     <div class="hero-head">
-      <h1>lionturtle loads <em>1.7×</em> as fast as RocksDB and leads every YCSB workload</h1>
+      <h1><em>YCSB</em> throughput with synchronous writes</h1>
       <div class="hero-meta">
-        <span><b>YCSB</b> · 50M records of 128 bytes · LZ4 on every engine</span>
-        <span>16 client threads · 4 GB memory cap · 1 GB block cache</span>
+        <span><b>50M</b> records of 128 bytes · LZ4 · mean of two runs</span>
+        <span>16 clients · 4 GiB memory cap · 1 GiB cache</span>
         <span>EC2 i7ie.6xlarge · instance-store NVMe</span>
       </div>
     </div>
@@ -127,7 +127,7 @@ html.capture[data-theme="dark"] { --bg: #0d1117; }
         <span><i class="sw" style="background:var(--rocks)"></i>RocksDB</span>
         <span><i class="sw" style="background:var(--third)"></i>fjall</span>
       </div>
-      <span>Values compress to half their size. Bytes written per user byte during load: lionturtle 4.0, RocksDB 4.4, fjall 5.1.</span>
+      <span>During load, lionturtle wrote 8.03 bytes per user byte, RocksDB 7.40 and fjall 37.09.</span>
     </div>
   </div>
 
@@ -135,8 +135,8 @@ html.capture[data-theme="dark"] { --bg: #0d1117; }
     <div class="hero-head">
       <h1 id="latency-title"></h1>
       <div class="hero-meta">
-        <span><b>YCSB</b> · 50M records of 128 bytes · LZ4 on every engine</span>
-        <span>16 client threads · 4 GB memory cap · 1 GB block cache</span>
+        <span><b>50M</b> records of 128 bytes · LZ4 · mean of two runs</span>
+        <span>16 clients · 4 GiB memory cap · 1 GiB cache</span>
         <span>EC2 i7ie.6xlarge · instance-store NVMe</span>
       </div>
     </div>
@@ -148,7 +148,7 @@ html.capture[data-theme="dark"] { --bg: #0d1117; }
         <span><i class="sw" style="background:var(--third)"></i>fjall</span>
         <span><svg class="mk" width="46" height="12" viewBox="0 0 46 12"><line x1="6" x2="40" y1="6" y2="6" stroke="var(--ink-2)" stroke-width="2"/><circle cx="6" cy="6" r="4.5" fill="var(--ink-2)" stroke="var(--surface)" stroke-width="2"/><circle cx="40" cy="6" r="4" fill="var(--surface)" stroke="var(--ink-2)" stroke-width="2"/></svg>p99 to p99.9, labeled with p99.9</span>
       </div>
-      <span>The same runs as the throughput chart. A read-modify-write includes its read.</span>
+      <span>Each insert and update waits for durability. A read-modify-write includes its read.</span>
     </div>
   </div>
 
@@ -168,31 +168,31 @@ html.capture[data-theme="dark"] { --bg: #0d1117; }
 
 <script>
 const D = {
-  // BENCHMARKS.md, YCSB at 50M records with LZ4: thousand ops/s for lionturtle, RocksDB, fjall
+  // BENCHMARKS.md, YCSB at 50M records with LZ4: synchronous writes, thousand ops/s for lionturtle, RocksDB, fjall
   ycsb: [
-    ["Load", "inserts", 1758, 1016, 401],
-    ["Workload A", "50% read, 50% update", 1485, 1225, 561],
-    ["Workload B", "95% read, 5% update", 1515, 1288, 1077],
-    ["Workload C", "100% read", 1545, 1330, 1120],
-    ["Workload E", "95% scan, 5% insert", 240, 223, 48],
-    ["Workload F", "50% read, 50% read-modify-write", 961, 858, 590],
+    ["Load", "inserts", 187.5, 63.7, 13.6],
+    ["Workload A", "50% read, 50% update", 330.5, 130.1, 26.3],
+    ["Workload B", "95% read, 5% update", 1175.2, 648.1, 235.1],
+    ["Workload C", "100% read", 1605.6, 1335.4, 1150.7],
+    ["Workload E", "95% scan, 5% insert", 205.7, 172.9, 45.2],
+    ["Workload F", "50% read, 50% read-modify-write", 299.0, 109.7, 26.2],
   ],
   // BENCHMARKS.md, YCSB at 50M records with LZ4: [p99, p99.9] in µs for lionturtle, RocksDB, fjall
   latency: {
-    title: "Update and insert p99.9 stays within <em>58 µs</em>, <span class=\"nw\">6–37×</span> below RocksDB's",
+    title: "<em>YCSB</em> latency with synchronous writes",
     reads: [
-      ["A", "reads", [125, 255], [113, 290], [121, 234]],
-      ["B", "reads", [103, 162], [111, 156], [128, 221]],
-      ["C", "reads", [102, 145], [110, 143], [127, 216]],
-      ["E", "scans", [287, 402], [331, 415], [6533, 7617]],
-      ["F", "reads", [112, 225], [113, 218], [130, 239]],
+      ["A", "reads", [109, 190], [112, 181], [126, 221]],
+      ["B", "reads", [107, 190], [111, 189], [123, 212]],
+      ["C", "reads", [102, 128], [110, 148], [125, 212]],
+      ["E", "scans", [300, 414], [397, 517], [6449, 7123]],
+      ["F", "reads", [108, 196], [113, 197], [126, 226]],
     ],
     writes: [
-      ["Load", "inserts", [22, 58], [27, 327], [288, 473]],
-      ["A", "updates", [5, 15], [20, 435], [221, 345]],
-      ["B", "updates", [4, 12], [13, 440], [21, 100]],
-      ["E", "inserts", [7, 15], [18, 129], [18, 29]],
-      ["F", "read-modify-writes", [114, 246], [122, 534], [168, 277]],
+      ["Load", "inserts", [209, 280], [482, 574], [5851, 296419]],
+      ["A", "updates", [160, 242], [470, 534], [14909, 27509]],
+      ["B", "updates", [147, 208], [469, 535], [6089, 9511]],
+      ["E", "inserts", [129, 161], [439, 760], [332, 479]],
+      ["F", "read-modify-writes", [233, 329], [489, 589], [8913, 14840]],
     ],
   },
   // BENCHMARKS.md, durable writes under load: latency in ms at each offered rate
@@ -243,7 +243,7 @@ const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls)
 })();
 
 (function latency() {
-  const L = D.latency, W = 960, X0 = 178, X1 = W - 64, LO = Math.log10(5), HI = Math.log10(10000);
+  const L = D.latency, W = 960, X0 = 178, X1 = W - 64, LO = Math.log10(50), HI = Math.log10(500000);
   const x = v => X0 + (Math.log10(v) - LO) / (HI - LO) * (X1 - X0);
   const LINE = 16, GROUP = 22, HEAD = 34, NS = "http://www.w3.org/2000/svg";
   const sv = (tag, attrs, text) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (text != null) e.textContent = text; return e; };
@@ -252,7 +252,7 @@ const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls)
   const sections = [["WRITES", L.writes], ["READS · SCANS ON E", L.reads]];
   const H = sections.reduce((h, [, rows]) => h + HEAD + rows.length * (2 * LINE + GROUP), 0) + 34;
   const svg = sv("svg", { viewBox: `0 0 ${W} ${H}`, role: "img" });
-  const ticks = [10, 100, 1000, 10000], grid = sv("g"), marks = sv("g");
+  const ticks = [100, 1000, 10000, 100000], grid = sv("g"), marks = sv("g");
   svg.append(grid, marks);
   let top = 0;
   for (const [title, rows] of sections) {

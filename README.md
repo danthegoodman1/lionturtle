@@ -8,6 +8,11 @@ lionturtle is an embedded key-value store in Rust for Linux and for macOS on App
 
 The TurtleTree is a Bε-tree that merges each full memtable into the tree as one checkpoint. Its nodes buffer several checkpoints before data reaches the leaves. [DESIGN.md](DESIGN.md#differences-from-the-c-turtlekv) describes how it differs from the C++ TurtleKV.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/latency-dark.png">
+  <img src="docs/images/latency-light.png" alt="YCSB with 50 million records, 16 clients and synchronous writes. The chart shows p99 to p99.9 latency for lionturtle, RocksDB and fjall. The benchmark guide lists each percentile and its paired buffered result.">
+</picture>
+
 ## Features
 
 **Shared syncs.** Synchronous writers share log writes and fsyncs. Each waits until its own record is durable. The store overwrites retired log segments and can [preallocate](#configuration) new ones.
@@ -61,6 +66,39 @@ At fixed arrival rates, latency includes time queued behind earlier requests. Th
 |  | RocksDB | 1,314 ms | 1,602 ms | 1,316 ms | 1,603 ms | 11.39 |
 
 At 11k ops/s, lionturtle wrote 12.66 bytes per user byte and RocksDB wrote 7.90. In the closed-loop fsync runs, the slowest update took 791 ms for lionturtle and 87 ms for RocksDB. Peak RSS was 2.85 GB and 1.69 GB respectively.
+
+### YCSB at 50M records
+
+The charts show synchronous writes. The tables pair them with buffered runs. Workload C is read-only and inherits the store built by the preceding phases. All three engines use LZ4, 16 clients and a 4 GiB memory cap including page cache. Each 128-byte record has an 8-byte key and a value made of 60 random bytes repeated twice. Throughput is the mean of two complete runs per mode.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/ycsb-dark.png">
+  <img src="docs/images/ycsb-light.png" alt="Throughput with synchronous writes, in thousands of operations per second. The table below gives all six workloads for lionturtle, RocksDB and fjall.">
+</picture>
+
+| Workload (thousand ops/s) | Mode | lionturtle | RocksDB | fjall |
+|---|---|--:|--:|--:|
+| Load (inserts) | fsync | 187.5 | 63.7 | 13.6 |
+|  | Buffered | 1,665.1 | 1,028.1 | 384.7 |
+| A (50% reads, 50% updates) | fsync | 330.5 | 130.1 | 26.3 |
+|  | Buffered | 1,481.9 | 1,258.1 | 535.9 |
+| B (95% reads, 5% updates) | fsync | 1,175.2 | 648.1 | 235.1 |
+|  | Buffered | 1,424.4 | 1,308.5 | 1,087.9 |
+| C (100% reads) | fsync | 1,605.6 | 1,335.4 | 1,150.7 |
+|  | Buffered | 1,538.7 | 1,362.1 | 1,106.8 |
+| E (95% scans, 5% inserts) | fsync | 205.7 | 172.9 | 45.2 |
+|  | Buffered | 246.7 | 232.0 | 44.1 |
+| F (50% reads, 50% read-modify-writes) | fsync | 299.0 | 109.7 | 26.2 |
+|  | Buffered | 965.7 | 883.2 | 580.2 |
+
+Write amplification counts the storage bytes written per byte of keys and values. The whole-run figures include all six phases. [The benchmark guide](BENCHMARKS.md#ycsb-at-50m-records) gives latency percentiles and write amplification by workload.
+
+| Bytes written per user byte | Mode | lionturtle | RocksDB | fjall |
+|---|---|--:|--:|--:|
+| Load | fsync | 8.03 | 7.40 | 37.09 |
+|  | Buffered | 3.95 | 4.48 | 5.05 |
+| Whole run | fsync | 8.10 | 6.94 | 35.16 |
+|  | Buffered | 3.36 | 3.87 | 4.36 |
 
 ### Log growth and reuse
 

@@ -5,6 +5,7 @@ The **fsync** rows measure writes that wait for durability. Concurrent writers c
 Set both `--sync-load 1` and `--sync 1` in `kvbench` to make the initial inserts and later writes synchronous, respectively. The paired buffered runs set both flags to 0. The JSON phase summaries report the requested `sync` mode. A read-only phase issues no user writes.
 
 - [Durable writes under load](#durable-writes-under-load)
+- [YCSB at 50M records](#ycsb-at-50m-records)
 - [Synchronous writes](#synchronous-writes)
 - [How the benchmarks run](#how-the-benchmarks-run)
 
@@ -95,6 +96,96 @@ done
 kvbench divides the operation count evenly among clients, rounding down to a multiple of 128. The fixed-rate phases therefore run 32 or 64 fewer operations than the rate times 300.
 
 To reproduce the paired buffered rows, load a fresh lionturtle store with `--sync-load 0 --sync 0` and use `--sync 0` in both timed runs. Keep the same cache, LZ4 setting and 3 GiB memory cap.
+
+## YCSB at 50M records
+
+Each run loads 50M records with 8-byte keys and 120-byte values, then runs workloads A, B, C, E and F in order on the same store. Each workload issues 50M operations except E, which issues 5M and scans up to 100 keys per scan. A read-modify-write includes both the read and the update. All three engines use 16 clients, a 1 GiB cache, 128 MiB memtables and a 4 GiB memory cap including page cache.
+
+For each engine and data set, two complete runs use fsync for every insert and update and two use buffered writes throughout. Throughput and latency tables show the arithmetic mean of the two runs in each mode, including the percentiles measured in each run. We trimmed the drive and dropped page cache before each run.
+
+Background work carries across phase boundaries. A phase with few writes can have high amplification if it pays for earlier writes. The whole-run ratio divides total storage bytes written during all six phases by total user bytes written. This includes background writes in the read-only workload C and excludes work after the last phase.
+
+### LZ4 with compressible values
+
+Each value repeats 60 random bytes twice. All three engines use LZ4. The lionturtle fsync runs preceded the RocksDB and fjall fsync runs on the same instance.
+
+With fsync, lionturtle wrote more bytes per user byte than RocksDB on the load and workloads A, B and F. The largest gap was on B, where only 5% of operations are updates. With few concurrent updates, fewer records can share each 4 KiB log write. In buffered mode the engine can accumulate records between log writes.
+
+| Workload (thousand ops/s) | Mode | lionturtle | RocksDB | fjall |
+|---|---|--:|--:|--:|
+| Load (inserts) | fsync | 187.5 | 63.7 | 13.6 |
+|  | Buffered | 1,665.1 | 1,028.1 | 384.7 |
+| A (50% reads, 50% updates) | fsync | 330.5 | 130.1 | 26.3 |
+|  | Buffered | 1,481.9 | 1,258.1 | 535.9 |
+| B (95% reads, 5% updates) | fsync | 1,175.2 | 648.1 | 235.1 |
+|  | Buffered | 1,424.4 | 1,308.5 | 1,087.9 |
+| C (100% reads) | fsync | 1,605.6 | 1,335.4 | 1,150.7 |
+|  | Buffered | 1,538.7 | 1,362.1 | 1,106.8 |
+| E (95% scans, 5% inserts) | fsync | 205.7 | 172.9 | 45.2 |
+|  | Buffered | 246.7 | 232.0 | 44.1 |
+| F (50% reads, 50% read-modify-writes) | fsync | 299.0 | 109.7 | 26.2 |
+|  | Buffered | 965.7 | 883.2 | 580.2 |
+
+| Bytes written per user byte | Mode | lionturtle | RocksDB | fjall |
+|---|---|--:|--:|--:|
+| Load | fsync | 8.03 | 7.40 | 37.09 |
+|  | Buffered | 3.95 | 4.48 | 5.05 |
+| A | fsync | 7.35 | 6.19 | 33.70 |
+|  | Buffered | 2.95 | 3.47 | 3.77 |
+| B | fsync | 15.72 | 7.14 | 33.51 |
+|  | Buffered | 2.33 | 3.39 | 2.27 |
+| E | fsync | 31.77 | 35.00 | 33.93 |
+|  | Buffered | 1.21 | 1.76 | 12.44 |
+| F | fsync | 7.92 | 6.45 | 32.93 |
+|  | Buffered | 2.68 | 3.13 | 3.71 |
+| Whole run | fsync | 8.10 | 6.94 | 35.16 |
+|  | Buffered | 3.36 | 3.87 | 4.36 |
+
+| Operation (p99 / p99.9 in µs) | Mode | lionturtle | RocksDB | fjall |
+|---|---|--:|--:|--:|
+| Load (inserts) | fsync | 209 / 280 | 482 / 574 | 5,851 / 296,419 |
+|  | Buffered | 31 / 67 | 27 / 329 | 318 / 527 |
+| A (updates) | fsync | 160 / 242 | 470 / 534 | 14,909 / 27,509 |
+|  | Buffered | 6 / 16 | 20 / 438 | 238 / 372 |
+| B (updates) | fsync | 147 / 208 | 469 / 535 | 6,089 / 9,511 |
+|  | Buffered | 4 / 13 | 12 / 447 | 22 / 112 |
+| E (inserts) | fsync | 129 / 161 | 439 / 760 | 332 / 479 |
+|  | Buffered | 7 / 16 | 17 / 134 | 19 / 31 |
+| F (read-modify-writes) | fsync | 233 / 329 | 489 / 589 | 8,913 / 14,840 |
+|  | Buffered | 114 / 239 | 120 / 538 | 170 / 281 |
+| A (reads) | fsync | 109 / 190 | 112 / 181 | 126 / 221 |
+|  | Buffered | 122 / 246 | 111 / 271 | 121 / 234 |
+| B (reads) | fsync | 107 / 190 | 111 / 189 | 123 / 212 |
+|  | Buffered | 104 / 176 | 110 / 148 | 127 / 222 |
+| C (reads) | fsync | 102 / 128 | 110 / 148 | 125 / 212 |
+|  | Buffered | 103 / 137 | 109 / 140 | 127 / 217 |
+| E (scans) | fsync | 300 / 414 | 397 / 517 | 6,449 / 7,123 |
+|  | Buffered | 282 / 397 | 329 / 421 | 7,655 / 8,659 |
+| F (reads) | fsync | 108 / 196 | 113 / 197 | 126 / 226 |
+|  | Buffered | 111 / 219 | 112 / 215 | 130 / 241 |
+
+| Space (GB) | Mode | lionturtle | RocksDB | fjall |
+|---|---|--:|--:|--:|
+| Disk after load | fsync | 5.35 | 4.00 | 4.71 |
+|  | Buffered | 5.18 | 6.18 | 4.70 |
+| RSS after workload C | fsync | 2.01 | 1.69 | 1.81 |
+|  | Buffered | 2.06 | 1.66 | 1.83 |
+
+### Reproducing the YCSB runs
+
+Run each engine in a fresh directory on the instance-store drive. The example shows synchronous writes with LZ4. Set `mode=0` for buffered writes. For uncompressed data, replace the compression flags with `--compression none --compression-ratio 1`.
+
+```console
+cargo build --locked --release -p kvbench --features rocksdb --bin kvbench
+k=./target/release/kvbench
+mode=1
+opts="--records 50000000 --ops 50000000 --threads 16 --sync-load $mode --sync $mode --compression lz4 --compression-ratio 0.5"
+run="systemd-run --user --scope -p MemoryMax=4G -p MemorySwapMax=0"
+$run "$k" --engine lionturtle --dir /mnt/data/ycsb-lionturtle $opts
+$run env LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2 \
+  "$k" --engine rocksdb --dir /mnt/data/ycsb-rocksdb $opts
+$run "$k" --engine fjall --dir /mnt/data/ycsb-fjall $opts
+```
 
 ## Synchronous writes
 
