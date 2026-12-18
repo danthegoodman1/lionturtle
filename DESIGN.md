@@ -6,7 +6,7 @@ How lionturtle stores, reads and checkpoints data, what it guarantees, and how i
 
 - [How it works](#how-it-works)
 - [Guarantees](#guarantees)
-- [Differences from the C++ TurtleKV](#differences-from-the-c-lionturtle)
+- [Differences from the C++ TurtleKV](#differences-from-the-c-turtlekv)
 - [Testing](#testing)
 - [Code layout](#code-layout)
 

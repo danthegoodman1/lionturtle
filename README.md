@@ -34,6 +34,34 @@ The TurtleTree is a Bε-tree that merges each full memtable into the tree as one
 
 **Fsync** means that each write waits for durability before returning. **Buffered** writes can return before they are durable. The paired runs use the same mode for the load and the updates. These measurements used an EC2 i7ie.6xlarge with 24 vCPUs and one NVMe instance-store drive. [BENCHMARKS.md](BENCHMARKS.md) gives the full results, machine settings and commands.
 
+### Durable writes under load
+
+With 128 clients and synchronous writes, lionturtle sustained **255.4k ops/s** and wrote **8.12 bytes per user byte**. RocksDB sustained 202.4k ops/s and wrote 11.99 bytes per user byte. Each engine served a 50/50 mix of reads and updates on 20M records of about 1 KB under a 3 GiB memory cap. Each closed-loop run issued 140M operations. The lionturtle rows below average two closed-loop runs per mode and give the first five-minute run at 150k ops/s. RocksDB ran once in closed loop.
+
+| Schedule | Mode | Thousand ops/s | Read p99 | Read p99.9 | Update p99 | Update p99.9 | Bytes written per user byte |
+|---|---|--:|--:|--:|--:|--:|--:|
+| Closed loop | fsync | 255.4 | 487 µs | 831 µs | 878 µs | 2.34 ms | 8.12 |
+|  | Buffered | 248.0 | 696 µs | 1.07 ms | 19 µs | 971 µs | 8.06 |
+| 150k/s offered | fsync | 150.0 | 304 µs | 3.31 ms | 369 µs | 3.31 ms | 8.85 |
+|  | Buffered | 150.0 | 303 µs | 3.02 ms | 33 µs | 2.87 ms | 8.23 |
+
+At fixed arrival rates, latency includes time queued behind earlier requests. The chart shows the first five-minute run per rate with synchronous writes. The [full results](BENCHMARKS.md#durable-writes-under-load) include a second pass at 118k and 150k ops/s. ScyllaDB's measurements come from an earlier single-node run with a batch-mode commitlog on the same instance type.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/durable-dark.png">
+  <img src="docs/images/durable-light.png" alt="Read and update p99 and p99.9 at four offered rates with 128 clients and durable updates. The table below shows 70k and 150k ops/s.">
+</picture>
+
+| Offered ops/s | Engine | Read p99 | Read p99.9 | Update p99 | Update p99.9 | Write amplification |
+|---|---|--:|--:|--:|--:|--:|
+| 70k | lionturtle | 0.22 ms | 0.88 ms | 0.23 ms | 0.80 ms | 10.71 |
+|  | RocksDB | 2.7 ms | 9.1 ms | 4.9 ms | 11.6 ms | 11.00 |
+|  | ScyllaDB | 9.3 ms | 31 ms | 9.3 ms | 30 ms | — |
+| 150k | lionturtle | 0.30 ms | 3.3 ms | 0.37 ms | 3.3 ms | 8.85 |
+|  | RocksDB | 1,314 ms | 1,602 ms | 1,316 ms | 1,603 ms | 11.39 |
+
+At 11k ops/s, lionturtle wrote 12.66 bytes per user byte and RocksDB wrote 7.90. In the closed-loop fsync runs, the slowest update took 791 ms for lionturtle and 87 ms for RocksDB. Peak RSS was 2.85 GB and 1.69 GB respectively.
+
 ### Log growth and reuse
 
 With 64 writers, throughput depends on whether the log is growing or reusing space. The short run inserts 131,072 records and updates as many in the first segment. The longer run inserts 3M records, completes a checkpoint and then runs 3M updates. These are medians of three runs per mode with 128-byte records and LZ4.

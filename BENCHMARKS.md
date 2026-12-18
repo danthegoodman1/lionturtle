@@ -4,10 +4,97 @@ The **fsync** rows measure writes that wait for durability. Concurrent writers c
 
 Set both `--sync-load 1` and `--sync 1` in `kvbench` to make the initial inserts and later writes synchronous, respectively. The paired buffered runs set both flags to 0. The JSON phase summaries report the requested `sync` mode. A read-only phase issues no user writes.
 
+- [Durable writes under load](#durable-writes-under-load)
 - [Synchronous writes](#synchronous-writes)
 - [How the benchmarks run](#how-the-benchmarks-run)
 
-The EC2 runs use an i7ie.6xlarge with 24 vCPUs, the C6 idle state disabled and one instance-store NVMe drive formatted with ext4. All results are from Linux.
+The EC2 runs use an i7ie.6xlarge with 24 vCPUs, the C6 idle state disabled and one instance-store NVMe drive formatted with ext4. All results are from Linux. Use empty, dedicated data directories. The benchmark removes its data when it finishes unless `--keep 1` is set.
+
+## Durable writes under load
+
+128 clients run workload A with uniform keys, half reads and half updates. Each store holds 20M records with 8-byte keys and 1,000-byte values. The 3 GiB memory cap includes page cache, so most reads go to disk. The embedded engines use LZ4 with random values and a 256 MiB block cache. Each timed run starts from a copy of a settled store with the files evicted from page cache.
+
+### Effect of fsync on lionturtle
+
+In the closed-loop test, each client starts a new operation as soon as the last one returns. Each pass issues 140M operations. The table shows the mean throughput and mean of each percentile across two passes per mode. For the fixed rate, the table shows the first five-minute run in each mode. Latency includes time waiting behind earlier operations on the same client.
+
+| Schedule | Mode | Thousand ops/s | Read p99 | Read p99.9 | Update p99 | Update p99.9 | Bytes written per user byte |
+|---|---|--:|--:|--:|--:|--:|--:|
+| Closed loop | fsync | 255.4 | 487 µs | 831 µs | 878 µs | 2.34 ms | 8.12 |
+|  | Buffered | 248.0 | 696 µs | 1.07 ms | 19 µs | 971 µs | 8.06 |
+| 150k/s offered | fsync | 150.0 | 304 µs | 3.31 ms | 369 µs | 3.31 ms | 8.85 |
+|  | Buffered | 150.0 | 303 µs | 3.02 ms | 33 µs | 2.87 ms | 8.23 |
+
+### Fixed arrival rates with durable writes
+
+Every update waits for durability. Each rate runs for five minutes. The table shows the first run at each rate. The count of slow seconds covers the first 300 one-second intervals.
+
+| Offered ops/s | Engine | Read p50 | Read p99 | Read p99.9 | Update p50 | Update p99 | Update p99.9 | Seconds with read p99 over 10 ms | Write amplification |
+|---|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| 11k | lionturtle | 93 µs | 0.18 ms | 0.27 ms | 36 µs | 0.11 ms | 0.14 ms | 0 | 12.66 |
+|  | RocksDB | 110 µs | 0.21 ms | 0.44 ms | 186 µs | 0.41 ms | 3.4 ms | 0 | 7.90 |
+|  | ScyllaDB | 193 µs | 1.4 ms | 2.8 ms | 107 µs | 1.3 ms | 2.3 ms | 0 | — |
+| 70k | lionturtle | 98 µs | 0.22 ms | 0.88 ms | 82 µs | 0.23 ms | 0.80 ms | 0 | 10.71 |
+|  | RocksDB | 114 µs | 2.7 ms | 9.1 ms | 407 µs | 4.9 ms | 11.6 ms | 7 | 11.00 |
+|  | ScyllaDB | 540 µs | 9.3 ms | 31 ms | 529 µs | 9.3 ms | 30 ms | 62 | — |
+| 118k | lionturtle | 103 µs | 0.27 ms | 2.7 ms | 137 µs | 0.33 ms | 2.7 ms | 1 | 9.24 |
+|  | RocksDB | 122 µs | 685 ms | 1,327 ms | 509 µs | 685 ms | 1,330 ms | 126 | 11.34 |
+| 150k | lionturtle | 107 µs | 0.30 ms | 3.3 ms | 153 µs | 0.37 ms | 3.3 ms | 0 | 8.85 |
+|  | RocksDB | 136 µs | 1,314 ms | 1,602 ms | 665 µs | 1,316 ms | 1,603 ms | 190 | 11.39 |
+
+We repeated the two highest rates on the same machine. RocksDB's median read stayed below 140 µs at 150k ops/s, but requests queued up often enough for its read p99 to exceed a second in both runs. These tails depend on the offered rate and scheduling method.
+
+| Offered ops/s | Engine | Read p99 | Read p99.9 | Update p99 | Update p99.9 | Seconds with read p99 over 10 ms | Write amplification |
+|---|---|--:|--:|--:|--:|--:|--:|
+| 118k | lionturtle | 0.27 ms | 2.7 ms | 0.33 ms | 2.7 ms | 0 | 9.08 |
+|  | RocksDB | 422 ms | 1,397 ms | 421 ms | 1,400 ms | 126 | 11.44 |
+| 150k | lionturtle | 0.32 ms | 3.5 ms | 0.38 ms | 3.5 ms | 0 | 8.88 |
+|  | RocksDB | 1,150 ms | 1,571 ms | 1,152 ms | 1,573 ms | 220 | 11.47 |
+
+### Sustained throughput with durable writes
+
+In closed loop, a slow operation delays its client's next request. The embedded engines each ran 140M operations per pass. The lionturtle column averages two runs, including each run's percentiles, and gives the larger maximum latency and peak RSS. RocksDB ran once. ScyllaDB ran 90M operations.
+
+| Closed loop, 128 clients | lionturtle | RocksDB | ScyllaDB |
+|---|--:|--:|--:|
+| Sustained throughput | 255.4k ops/s | 202.4k ops/s | 88k ops/s |
+| First 40 seconds | 258.0k ops/s | 237.2k ops/s | 130k–152k ops/s |
+| Update p50 | 285 µs | 952 µs | 1.25 ms |
+| Update p99 | 878 µs | 4.09 ms | 4.4 ms |
+| Update p99.9 | 2.34 ms | 15.4 ms | 12 ms |
+| Update max | 791.2 ms | 87.4 ms | 53 ms |
+| Read p99 | 487 µs | 540 µs | 7.9 ms |
+| Read p99.9 | 831 µs | 895 µs | 24 ms |
+| Write amplification | 8.12 | 11.99 | — |
+| Peak RSS | 2.85 GB | 1.69 GB | — |
+
+lionturtle sustained 253.1k and 257.7k ops/s and wrote 8.12 bytes per user byte in both runs. At 11k ops/s, lionturtle wrote 12.66 bytes per user byte and RocksDB wrote 7.90. In the closed-loop fsync runs, the slowest update took 791 ms for lionturtle and 87 ms for RocksDB. Peak RSS was 2.85 GB and 1.69 GB respectively.
+
+The ScyllaDB figures are from an earlier run on another i7ie.6xlarge. Timed updates used a batch-mode commitlog. This single-node test used CQL over loopback and eight shards sharing the 3 GiB cap with the client. The embedded engines run in process and can use all 24 vCPUs. ScyllaDB only ran at 11k and 70k fixed ops/s.
+
+### Reproducing the embedded-engine runs
+
+Use a dedicated benchmark directory on the instance-store drive. `bench/aws/run.sh` trims the drive, copies the loaded store, evicts both copies from page cache, waits a minute and records the timed phase and per-second latency in `~/results`.
+
+```console
+cargo build --locked --release -p kvbench --features rocksdb --bin kvbench
+k=./target/release/kvbench
+load="--records 20000000 --value-size 1000 --cache-mb 256 --phases load --sync-load 1 --sync 1 --settle 1 --keep 1 --compression lz4"
+run="systemd-run --user --scope -p MemoryMax=3G -p MemorySwapMax=0"
+$run "$k" --engine lionturtle --threads 16 --dir /mnt/data/keep-lionturtle $load
+$run env LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2 \
+  "$k" --engine rocksdb --threads 8 --dir /mnt/data/keep-rocksdb $load
+for engine in lionturtle rocksdb; do
+  for rate in 11000 70000 118000 150000; do
+    THREADS=128 bench/aws/run.sh "$engine" "$engine-$rate" "$rate" "$((rate * 300))" --sync 1 --compression lz4
+  done
+  THREADS=128 bench/aws/run.sh "$engine" "$engine-peak" - 140000000 --sync 1 --compression lz4
+done
+```
+
+kvbench divides the operation count evenly among clients, rounding down to a multiple of 128. The fixed-rate phases therefore run 32 or 64 fewer operations than the rate times 300.
+
+To reproduce the paired buffered rows, load a fresh lionturtle store with `--sync-load 0 --sync 0` and use `--sync 0` in both timed runs. Keep the same cache, LZ4 setting and 3 GiB memory cap.
 
 ## Synchronous writes
 
@@ -65,9 +152,44 @@ $run "$k" --dir /mnt/data/bench-long --threads 64 --records 3000000 --ops 300000
 $run "$k" --dir /mnt/data/bench-paced --threads 64 --records 131072 --ops 262144 --rate 100000 $opts
 ```
 
+### Synchronous updates by writer count
+
+Each run loads 3M records, finishes outstanding checkpoints or compactions, then measures updates to random keys drawn from a scrambled Zipfian distribution. The initial inserts and the updates both wait for durability. The updates fit in a single memtable. The tests use 128-byte records, no compression, a 256 MiB cache and no memory cap. The table gives medians of three runs with 40,000 updates at one writer, 64,000 at 16 and 256,000 at 64.
+
+| Writers | Engine | Thousand updates/s | p50 (µs) | p99 (µs) | p99.9 (µs) | Bytes written per user byte |
+|---:|---|--:|--:|--:|--:|--:|
+| 1 | lionturtle | 38.6 | 23.4 | 94.9 | 107.7 | 33.22 |
+|  | RocksDB | 8.1 | 140.8 | 240.6 | 288.0 | 33.17 |
+|  | RocksDB, recycled logs | 36.2 | 25.6 | 96.6 | 112.6 | 33.18 |
+|  | fjall | 32.7 | 23.0 | 184.8 | 239.9 | 33.36 |
+| 16 | lionturtle | 198.9 | 64.1 | 151.6 | 201.0 | 5.22 |
+|  | RocksDB | 61.6 | 221.2 | 479.0 | 523.3 | 4.03 |
+|  | RocksDB, recycled logs | 192.2 | 61.8 | 179.7 | 262.1 | 4.57 |
+|  | fjall | 30.5 | 25.1 | 514.0 | 127,533.1 | 33.31 |
+| 64 | lionturtle | 399.4 | 153.6 | 273.4 | 417.5 | 2.43 |
+|  | RocksDB | 144.7 | 438.0 | 636.4 | 715.8 | 2.02 |
+|  | RocksDB, recycled logs | 261.6 | 242.9 | 346.1 | 421.1 | 2.04 |
+|  | fjall | 17.8 | 25.7 | 264.7 | 541,065.2 | 33.30 |
+
+A single 128-byte update can require a 4 KiB write even before other work is counted. Grouping several updates into a single sync spreads that cost across writers. The second RocksDB configuration sets `recycle_log_file_num` to 4. The script removes its data directory between runs, so use a dedicated directory.
+
+```console
+cargo build --locked --release -p kvbench --features rocksdb --bin kvbench
+bench/sync.sh /mnt/data/bench-sync
+```
+
 ### One writer committing batches
 
-The `lone_writer` example models a metadata store. One client reads a key, then commits a durable batch of 257 operations, about 13 KB. The example measures each get and commit together and counts page faults. Each run lasts a minute with log preallocation enabled. A rate of zero runs the next batch as soon as the previous one returns.
+The `lone_writer` example models a metadata store. One client reads a key, then commits a durable batch of 257 operations, about 13 KB. The example measures each get and commit together and counts page faults. Each run lasts a minute with log preallocation enabled. A rate of zero runs the next batch as soon as the previous one returns. Setting `MIMALLOC_PURGE_DELAY=-1` keeps freed memory mapped.
+
+| Schedule | mimalloc purge delay | Pass | Commits/s | p50 | p99 | p99.9 | Max | Commits over 4 ms |
+|---|---|--:|--:|--:|--:|--:|--:|--:|
+| Closed loop | `-1` | 1 | 6,335 | 154 µs | 254 µs | 357 µs | 1.69 ms | 0 |
+| Closed loop | `-1` | 2 | 6,321 | 154 µs | 257 µs | 359 µs | 1.58 ms | 0 |
+| 2,500/s | `-1` | 1 | 2,500 | 156 µs | 249 µs | 357 µs | 1.73 ms | 0 |
+| 2,500/s | `-1` | 2 | 2,500 | 157 µs | 240 µs | 329 µs | 1.63 ms | 0 |
+| 2,500/s | Default | 1 | 2,500 | 164 µs | 249 µs | 333 µs | 9.43 ms | 8 |
+| 2,500/s | Default | 2 | 2,500 | 159 µs | 240 µs | 335 µs | 9.71 ms | 7 |
 
 ```console
 cargo build --locked --release -p lionturtle --example lone_writer
@@ -78,6 +200,8 @@ MIMALLOC_PURGE_DELAY=-1 "$writer" /mnt/data/lone --preallocate 1 --rate 2500
 ```
 
 ## How the benchmarks run
+
+On a fresh EC2 benchmark host with the repository in `$HOME/lionturtle`, `ONE_DRIVE=1 bench/aws/setup.sh` formats the first instance-store drive as ext4 if `/mnt/data` is unmounted. Run `sudo cpupower idle-set -D 10` to disable C6 on this machine. The examples assume `systemd-run --user` can set memory limits and that jemalloc is installed.
 
 - **Durability.** In fsync mode, lionturtle calls `Db::write` with `sync = true`. RocksDB sets `WriteOptions::set_sync(true)`. fjall calls `persist(SyncData)` after each insert or update. In buffered mode, none of the engines requests a sync per operation. lionturtle reuses retired log segments. The RocksDB runs use its default log policy unless marked as recycled.
 - **Storage.** The EC2 NVMe drive reports a write-through cache. The workstation drive under ext4 has a volatile write cache, so Linux must also flush the cache on sync. Run on a quiet drive and trim it before each full run.

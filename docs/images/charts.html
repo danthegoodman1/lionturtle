@@ -160,7 +160,7 @@ html.capture[data-theme="dark"] { --bg: #0d1117; }
         <span><i class="sw" style="background:var(--rocks)"></i>RocksDB</span>
         <span><i class="sw" style="background:var(--third)"></i>ScyllaDB</span>
       </div>
-      <span>Workload A on 20M records of 1 KB, every update durable · five minutes per rate · EC2 i7ie.6xlarge</span>
+      <span>128 clients · 20M records · durable updates · first five-minute run per rate · ScyllaDB from an earlier run</span>
     </div>
   </div>
 
@@ -199,10 +199,10 @@ const D = {
   durable: {
     rates: [11000, 70000, 118000, 150000],
     panels: [
-      ["Read p99", { lt: [0.18, 0.22, 0.28, 0.32], rocks: [0.20, 2.8, 12, 22], third: [1.4, 9.3] }],
-      ["Read p99.9", { lt: [0.27, 0.73, 2.5, 3.3], rocks: [0.43, 12, 24, 46], third: [2.8, 31] }],
-      ["Update p99", { lt: [0.12, 0.23, 0.34, 0.38], rocks: [0.41, 5.1, 13, 23], third: [1.3, 9.3] }],
-      ["Update p99.9", { lt: [0.15, 0.68, 2.5, 3.4], rocks: [3.4, 14, 26, 47], third: [2.3, 30] }],
+      ["Read p99", { lt: [0.18, 0.22, 0.27, 0.30], rocks: [0.21, 2.7, 685, 1314], third: [1.4, 9.3] }],
+      ["Read p99.9", { lt: [0.27, 0.88, 2.7, 3.3], rocks: [0.44, 9.1, 1327, 1602], third: [2.8, 31] }],
+      ["Update p99", { lt: [0.11, 0.23, 0.33, 0.37], rocks: [0.41, 4.9, 685, 1316], third: [1.3, 9.3] }],
+      ["Update p99.9", { lt: [0.14, 0.80, 2.7, 3.3], rocks: [3.4, 11.6, 1330, 1603], third: [2.3, 30] }],
     ],
   },
 };
@@ -285,7 +285,7 @@ const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls)
 (function durable() {
   const host = document.getElementById("multiples");
   const S = D.durable, W = 480, H = 300, L = 58, R = 92, T = 14, B = 46;
-  const LO = Math.log10(0.1), HI = Math.log10(100);
+  const LO = Math.log10(0.1), HI = Math.log10(3000);
   const x = v => L + (v / 150000) * (W - L - R);
   const y = v => T + (1 - (Math.log10(v) - LO) / (HI - LO)) * (H - T - B);
   const NS = "http://www.w3.org/2000/svg";
@@ -296,7 +296,7 @@ const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls)
     const p = el("div", "card panel"); p.append(el("h3", null, title));
     const svg = sv("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": `${title} at ${S.rates.map(fmt).join(", ")} durable ops/s, log scale. ` +
       series.map(([k, n]) => `${n}: ${data[k].map(ms).join(", ")}`).join("; ") + "." });
-    for (const t of [0.1, 1, 10, 100]) {
+    for (const t of [0.1, 1, 10, 100, 1000]) {
       svg.append(sv("line", { x1: L, x2: W - R + 6, y1: y(t), y2: y(t), stroke: t === 0.1 ? "var(--axis)" : "var(--grid)", "stroke-width": 1 }));
       svg.append(sv("text", { x: L - 8, y: y(t) + 4, "text-anchor": "end" }, ms(t)));
     }
