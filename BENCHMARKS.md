@@ -171,6 +171,70 @@ With fsync, lionturtle wrote more bytes per user byte than RocksDB on the load a
 | RSS after workload C | fsync | 2.01 | 1.69 | 1.81 |
 |  | Buffered | 2.06 | 1.66 | 1.83 |
 
+### No compression with random values
+
+Each value contains 120 random bytes. All three engines store data without compression. During the synchronous load, lionturtle wrote 9.93 bytes per user byte and RocksDB wrote 10.71. Over all six phases the order reversed, with 9.82 for lionturtle and 9.26 for RocksDB.
+
+| Workload (thousand ops/s) | Mode | lionturtle | RocksDB | fjall |
+|---|---|--:|--:|--:|
+| Load (inserts) | fsync | 188.9 | 63.3 | 13.6 |
+|  | Buffered | 1,586.0 | 995.9 | 375.8 |
+| A (50% reads, 50% updates) | fsync | 321.4 | 127.9 | 26.4 |
+|  | Buffered | 1,300.2 | 1,033.9 | 504.2 |
+| B (95% reads, 5% updates) | fsync | 952.0 | 551.3 | 231.1 |
+|  | Buffered | 1,113.0 | 947.7 | 743.5 |
+| C (100% reads) | fsync | 1,229.3 | 969.9 | 774.8 |
+|  | Buffered | 1,173.7 | 947.3 | 765.8 |
+| E (95% scans, 5% inserts) | fsync | 160.6 | 123.3 | 42.3 |
+|  | Buffered | 175.6 | 144.8 | 44.9 |
+| F (50% reads, 50% read-modify-writes) | fsync | 279.7 | 105.9 | 26.1 |
+|  | Buffered | 762.5 | 669.6 | 486.7 |
+
+| Bytes written per user byte | Mode | lionturtle | RocksDB | fjall |
+|---|---|--:|--:|--:|
+| Load | fsync | 9.93 | 10.71 | 40.87 |
+|  | Buffered | 5.81 | 7.68 | 8.67 |
+| A | fsync | 8.79 | 7.66 | 37.30 |
+|  | Buffered | 4.26 | 5.00 | 7.54 |
+| B | fsync | 20.53 | 8.29 | 36.77 |
+|  | Buffered | 4.05 | 5.02 | 7.08 |
+| E | fsync | 32.27 | 33.93 | 38.14 |
+|  | Buffered | 1.22 | 2.17 | 2.95 |
+| F | fsync | 9.32 | 7.81 | 35.65 |
+|  | Buffered | 3.57 | 4.43 | 6.60 |
+| Whole run | fsync | 9.82 | 9.26 | 38.62 |
+|  | Buffered | 4.84 | 6.16 | 7.84 |
+
+| Operation (p99 / p99.9 in µs) | Mode | lionturtle | RocksDB | fjall |
+|---|---|--:|--:|--:|
+| Load (inserts) | fsync | 207 / 289 | 482 / 618 | 722 / 296,354 |
+|  | Buffered | 27 / 68 | 29 / 347 | 327 / 548 |
+| A (updates) | fsync | 159 / 247 | 471 / 560 | 14,819 / 27,353 |
+|  | Buffered | 6 / 19 | 21 / 473 | 211 / 334 |
+| B (updates) | fsync | 145 / 201 | 476 / 579 | 5,718 / 8,921 |
+|  | Buffered | 4 / 14 | 13 / 412 | 20 / 97 |
+| E (inserts) | fsync | 125 / 159 | 427 / 526 | 346 / 506 |
+|  | Buffered | 11 / 20 | 17 / 110 | 21 / 35 |
+| F (read-modify-writes) | fsync | 236 / 345 | 501 / 615 | 8,954 / 14,881 |
+|  | Buffered | 121 / 314 | 134 / 559 | 171 / 335 |
+| A (reads) | fsync | 112 / 210 | 119 / 226 | 137 / 237 |
+|  | Buffered | 132 / 304 | 123 / 383 | 136 / 460 |
+| B (reads) | fsync | 110 / 227 | 119 / 231 | 137 / 233 |
+|  | Buffered | 106 / 220 | 118 / 231 | 140 / 248 |
+| C (reads) | fsync | 103 / 144 | 117 / 228 | 136 / 235 |
+|  | Buffered | 104 / 163 | 117 / 226 | 138 / 241 |
+| E (scans) | fsync | 435 / 567 | 495 / 628 | 6,445 / 7,148 |
+|  | Buffered | 424 / 565 | 466 / 579 | 6,601 / 7,598 |
+| F (reads) | fsync | 112 / 227 | 122 / 237 | 138 / 235 |
+|  | Buffered | 118 / 289 | 121 / 261 | 145 / 302 |
+
+| Space (GB) | Mode | lionturtle | RocksDB | fjall |
+|---|---|--:|--:|--:|
+| Disk after load | fsync | 8.18 | 6.95 | 8.51 |
+|  | Buffered | 8.19 | 8.97 | 7.63 |
+| RSS after workload C | fsync | 2.00 | 1.62 | 1.89 |
+|  | Buffered | 1.95 | 1.62 | 1.89 |
+
 ### Reproducing the YCSB runs
 
 Run each engine in a fresh directory on the instance-store drive. The example shows synchronous writes with LZ4. Set `mode=0` for buffered writes. For uncompressed data, replace the compression flags with `--compression none --compression-ratio 1`.

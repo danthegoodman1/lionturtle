@@ -91,7 +91,7 @@ The charts show synchronous writes. The tables pair them with buffered runs. Wor
 | F (50% reads, 50% read-modify-writes) | fsync | 299.0 | 109.7 | 26.2 |
 |  | Buffered | 965.7 | 883.2 | 580.2 |
 
-Write amplification counts the storage bytes written per byte of keys and values. The whole-run figures include all six phases. [The benchmark guide](BENCHMARKS.md#ycsb-at-50m-records) gives latency percentiles and write amplification by workload.
+Write amplification counts the storage bytes written per byte of keys and values. The whole-run figures include all six phases. [The benchmark guide](BENCHMARKS.md#ycsb-at-50m-records) gives latency percentiles and write amplification by workload, plus runs with no compression.
 
 | Bytes written per user byte | Mode | lionturtle | RocksDB | fjall |
 |---|---|--:|--:|--:|
