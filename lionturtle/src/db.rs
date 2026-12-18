@@ -393,6 +393,12 @@ impl Commits {
         self.fold();
     }
 
+    // A parking key must be distinct from the address of fold_lock,
+    // even if the compiler places that mutex first in Commits.
+    fn wait_key(&self) -> usize {
+        std::ptr::from_ref(&self.waiters) as usize
+    }
+
     /// Advances `visible` over the committed batches at the front.
     fn fold(&self) {
         let mut advanced = false;
@@ -422,7 +428,7 @@ impl Commits {
         }
         if advanced && self.waiters.load(SeqCst) > 0 {
             // SAFETY: no callback panics or calls into parking_lot.
-            unsafe { parking_lot_core::unpark_all(self as *const Commits as usize, parking_lot_core::DEFAULT_UNPARK_TOKEN) };
+            unsafe { parking_lot_core::unpark_all(self.wait_key(), parking_lot_core::DEFAULT_UNPARK_TOKEN) };
         }
     }
 
@@ -459,7 +465,7 @@ impl Commits {
                 return;
             }
         }
-        let key = self as *const Commits as usize;
+        let key = self.wait_key();
         self.waiters.fetch_add(1, SeqCst);
         while !done() {
             // Fold outside `validate` (which runs under parking_lot's lock).
@@ -1686,7 +1692,7 @@ impl Inner {
                 SERVED.with_borrow_mut(|served| {
                     let mut w = WriterGuard { inner: self, w: Some(w) };
                     served.clear();
-                    self.serve(&mut w, served);
+                    self.serve(&mut w, &request.done, served);
                     // Releasing the lock wakes a writer to take the next turn.
                     drop(w);
                     Self::wake(served);
@@ -1726,7 +1732,13 @@ impl Inner {
     /// served, sits in the memtable a rotation may have to wait to
     /// checkpoint. A request needing a rotation after that waits for the next
     /// turn.
-    fn serve(&self, w: &mut Writer, served: &mut Vec<usize>) {
+    fn serve(&self, w: &mut Writer, own_done: &AtomicBool, served: &mut Vec<usize>) {
+        // Another turn may have served us between checking `done` and
+        // acquiring the lock. Commit our ticket first. A new turn could
+        // otherwise wait for that very ticket to free a commit slot.
+        if own_done.load(Relaxed) {
+            return;
+        }
         let mut p = self.queue.swap(std::ptr::null_mut(), Acquire);
         // The queue runs newest first: its requests join the carried ones
         // in that order, then turn around in place.
@@ -3032,6 +3044,71 @@ fn consume_mem(mems: &mut [MemSource], tree: &mut TreeScan, io: &PageIo, w: usiz
 mod tests {
     use super::*;
     use crate::sim::{FaultConfig, SimStorage};
+
+    #[test]
+    fn a_turn_leaves_room_in_the_commit_ring() {
+        let disk = Arc::new(SimStorage::new(14, FaultConfig::default()));
+        let db = Db::open(disk, Options { background: false, ..Options::default() }).unwrap();
+        let mem = db.inner.version.load().active.clone();
+        let ops = [WriteOp::put("k", "v")];
+        let mut body = wal::Body::default();
+        body.encode(&ops, &[]);
+        // Queue all the batches before the first turn, without needing
+        // thousands of OS threads to arrive at the same time.
+        let requests: Vec<_> = (0..COMMIT_RING)
+            .map(|_| Request {
+                body: &body,
+                ops: 1,
+                entry_bytes: op_entry_bytes(ops[0].op()),
+                user_bytes: 2,
+                sync: false,
+                shard: 0,
+                next: AtomicPtr::new(std::ptr::null_mut()),
+                out: UnsafeCell::new(None),
+                done: AtomicBool::new(false),
+            })
+            .collect();
+        for request in &requests {
+            db.inner.enqueue(request);
+        }
+        db.inner.await_request(&requests[0]);
+        for (i, request) in requests.iter().enumerate() {
+            assert_eq!(request.done.load(Acquire), i < TURN_LIMIT);
+        }
+        db.inner.await_request(requests.last().unwrap());
+        for request in requests {
+            let a = request.out.into_inner().unwrap().unwrap();
+            mem.insert_all(&ops, a.seq, a.ticket, false);
+            db.inner.commits.commit(a.ticket);
+            mem.inflight.exit(request.shard);
+        }
+        // Wrap around to the first slot.
+        db.put(b"k", b"next").unwrap();
+        assert_eq!(db.last_seq(), COMMIT_RING + 1);
+    }
+
+    #[test]
+    fn a_served_writer_leaves_the_next_turn_to_another_writer() {
+        let disk = Arc::new(SimStorage::new(13, FaultConfig::default()));
+        let db = Db::open(disk, Options { background: false, ..Options::default() }).unwrap();
+        std::thread::scope(|scope| {
+            let mut w = db.inner.lock_writer();
+            let next = scope.spawn(|| db.put(b"next", b"value"));
+            while db.inner.queue.load(Acquire).is_null() {
+                std::thread::yield_now();
+            }
+
+            // Simulate a writer that saw its request pending but was served
+            // before it acquired the lock. It must leave the queue alone
+            // even if more requests have arrived in the meantime.
+            let mut served = Vec::new();
+            db.inner.serve(&mut w, &AtomicBool::new(true), &mut served);
+            drop(w);
+            next.join().unwrap().unwrap();
+            assert!(served.is_empty());
+        });
+        assert_eq!(db.get(b"next").unwrap().as_deref(), Some(&b"value"[..]));
+    }
 
     /// A snapshot whose loaded `Version` predates a memtable rotation must
     /// clamp `seq()` to that version's active memtable rather than reporting

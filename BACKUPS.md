@@ -2,7 +2,7 @@
 
 `Db::backup` backs up a store while it serves reads and writes. A backup holds every write completed before the call and none made after it returns, with each batch whole. It copies one checkpoint's pages and blobs as they are stored, verifies each checksum on the way, and reads at a set rate.
 
-[DESIGN.md](DESIGN.md#backups) describes the mechanism and [BENCHMARKS.md](BENCHMARKS.md#backups) what it costs. This page covers how to use it.
+[DESIGN.md](DESIGN.md#backups) describes the mechanism. This guide covers how to use it and [what a backup costs the store](#what-a-backup-costs-the-store).
 
 ## Take a backup
 

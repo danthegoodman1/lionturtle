@@ -220,7 +220,7 @@ impl Rocks {
         });
         // Buffer the log in memory like the other engines, unless writes
         // sync.
-        opts.set_manual_wal_flush(!args.sync);
+        opts.set_manual_wal_flush(!args.sync && !args.sync_load);
         if args.rocksdb_recycle_logs {
             opts.set_recycle_log_file_num(4);
         }

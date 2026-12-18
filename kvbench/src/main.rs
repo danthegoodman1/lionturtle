@@ -6,6 +6,9 @@
 //! Prints one JSON object per phase with throughput, per-operation latency
 //! percentiles, and the bytes the process read from and wrote to storage.
 //!
+//! `--sync-load 1` requests a durable write per insert during `load`.
+//! `--sync 1` does the same for subsequent phases. Both default to 0.
+//!
 //! With `--rate`, client threads issue operations on a fixed schedule rather
 //! than back to back, and each latency counts from the operation's scheduled
 //! start, so time spent queued behind a stalled operation counts too. A rate
@@ -76,9 +79,10 @@ pub struct Args {
     pub keep: bool,
     /// Finish background work after the load, outside any timed phase.
     pub settle: bool,
-    /// Make every write in the timed phases durable before it returns. The
-    /// load stays buffered.
+    /// Make each write after the load durable before it returns.
     pub sync: bool,
+    /// Make each insert in the initial load durable before it returns.
+    pub sync_load: bool,
     /// RocksDB reuses retired log files, as lionturtle always does.
     pub rocksdb_recycle_logs: bool,
     /// Upper bound in MB/s for RocksDB's auto-tuned limiter on flush and
@@ -182,6 +186,7 @@ fn parse_args() -> Args {
         keep: num("--keep", 0) == 1,
         settle: num("--settle", 0) == 1,
         sync: num("--sync", 0) == 1,
+        sync_load: num("--sync-load", 0) == 1,
         rocksdb_recycle_logs: num("--rocksdb-recycle-logs", 0) == 1,
         rocksdb_rate_mb: num("--rocksdb-rate-mb", 0),
         scylla_host: get("--scylla-host").unwrap_or_else(|| "127.0.0.1:9042".into()),
@@ -364,6 +369,9 @@ impl Timeline {
 }
 
 fn run_load(engine: &Arc<dyn Engine>, args: &Args) -> PhaseResult {
+    let sync = args.sync_load;
+    // Keep all writers busy even on short runs of synchronous inserts.
+    let chunk = if sync { 1 } else { 1024 };
     let next = Arc::new(AtomicU64::new(0));
     let started = Instant::now();
     let handles: Vec<_> = (0..args.load_threads)
@@ -375,14 +383,14 @@ fn run_load(engine: &Arc<dyn Engine>, args: &Args) -> PhaseResult {
                 let mut rng = Rng::new(0xC0FFEE + t as u64);
                 let mut value = vec![0u8; vsize];
                 loop {
-                    let start = next.fetch_add(1024, Ordering::Relaxed);
+                    let start = next.fetch_add(chunk, Ordering::Relaxed);
                     if start >= records {
                         break;
                     }
-                    for i in start..(start + 1024).min(records) {
+                    for i in start..(start + chunk).min(records) {
                         rng.fill_value(&mut value, ratio);
                         let t0 = Instant::now();
-                        engine.put(&key_of(i), &value, false);
+                        engine.put(&key_of(i), &value, sync);
                         hist[2].record(t0.elapsed().as_nanos() as u64).ok();
                     }
                 }
@@ -699,11 +707,12 @@ fn main() {
         }
         let written_user: u64 = result.hist[1].len() + result.hist[2].len() + result.hist[4].len();
         println!(
-            r#"{{"engine":"{}","label":"{}","phase":"{}","threads":{},"records":{},"ops":{},"secs":{:.3},"kops":{:.1},"read_mb":{:.1},"write_mb":{:.1},"waf":{:.2},"scanned":{},"rss_mb":{:.0},"peak_rss_mb":{:.0},"cgroup_peak_mb":{:.0},"disk_mb":{:.0},"engine_stats":{}{}}}"#,
+            r#"{{"engine":"{}","label":"{}","phase":"{}","threads":{},"sync":{},"records":{},"ops":{},"secs":{:.3},"kops":{:.1},"read_mb":{:.1},"write_mb":{:.1},"waf":{:.2},"scanned":{},"rss_mb":{:.0},"peak_rss_mb":{:.0},"cgroup_peak_mb":{:.0},"disk_mb":{:.0},"engine_stats":{}{}}}"#,
             args.engine,
             args.label,
             phase,
             if phase == "load" { args.load_threads } else { args.threads },
+            if phase == "load" { args.sync_load } else { args.sync },
             records.load(Ordering::SeqCst),
             result.ops,
             secs,

@@ -550,6 +550,13 @@ impl Log {
         Flush { buf, offset, log: self.clone(), io }
     }
 
+    // The log and its pending mutex can have the same address. A
+    // mutex unlock could then hand the lock to a sync waiter, which
+    // would never release it. Reserve the flag's address for syncs.
+    fn sync_key(&self) -> usize {
+        std::ptr::from_ref(&self.syncing) as usize
+    }
+
     /// Returns once the first `end` bytes of the segment are durable, leading
     /// a write and fsync if none is running that covers them.
     pub fn sync_to(self: &Arc<Self>, end: u64) -> Result<()> {
@@ -557,8 +564,7 @@ impl Log {
         // it holds itself: a sync of one that has taken no record yet still
         // makes the one before it durable.
         self.settle()?;
-        // Waiters park on the log's address.
-        let key = Arc::as_ptr(self) as usize;
+        let key = self.sync_key();
         loop {
             if self.failed.load(Ordering::Acquire) {
                 return Err(std::io::Error::other("an earlier log write or fsync failed").into());
@@ -965,6 +971,14 @@ fn decode_record(data: &Bytes, pos: usize) -> Option<(u64, Vec<LogOp>, usize)> {
 mod tests {
     use super::*;
     use crate::sim::{FaultConfig, SimStorage};
+
+    #[test]
+    fn sync_waiters_cannot_receive_a_mutex_handoff() {
+        let disk = SimStorage::new(3, FaultConfig::default());
+        let log = WalWriter::create(&disk, 1, None, Buffers::default()).unwrap().log();
+        assert_ne!(log.sync_key(), std::ptr::from_ref(&log.pending) as usize);
+        assert_ne!(log.sync_key(), std::ptr::from_ref(&log.unsettled) as usize);
+    }
 
     #[test]
     fn flushes_reuse_their_buffers() {

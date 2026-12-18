@@ -14,7 +14,7 @@ workspace = true
 
 [dependencies]
 arc-swap = "1.7"
-bbtree = "0.1.5"
+bbtree = "0.1.7"
 bytes = "1"
 crc32c = "0.6"
 crossbeam-skiplist = "0.1"
